@@ -1,0 +1,65 @@
+# T-Rex (Qwen3-VL MoT VLA) dex2bench deployment defaults.
+policy_name: TRex
+task_name: 26_canned_food_tray_line_arrangement
+task_config: replay
+seed: 100000000
+instruction_type: unseen
+host: 127.0.0.1
+port: 9000
+episode_steps: 800
+warmup_steps: 60
+num_episodes: 0
+
+# T-Rex-specific
+# Repo containing scripts/test.py and qwen_vla/ (the model code is imported from there).
+trex_root: T-Rex   # path to the patched T-Rex clone (see README)
+# Checkpoint dir with config.json, model.pt, processor/, training_args.json.
+# Default: released midtrain ckpt (action heads are 62-D, so for a 54-D Bench2Dex
+# action space they are re-initialized — use only for pipeline smoke tests).
+checkpoint_path: <checkpoint dir>
+# q01/q99 stats in T-Rex sidecar format, produced by policy/TRex/compute_stats.py
+# (with --sim-f6-dir it also carries the fingertip-F6 calibration). Its action dim defines action_dim.
+stats_path: policy/TRex/stats/26_iiwa7_sharpa_stats.json
+dataset_name: bench2dex
+
+# Tactile input: none (visual-only, --disable_tactile 1) | deform (TacMap as deform maps)
+# | f6 (simulated fingertip wrench + VQ-VAE codes) | deform_f6 (both). Tactile modes need the
+# TacMap-capturing client (policy/TRex/eval_tactile_channels.sh; F6 modes turn on its
+# fingertip contact sensors).
+tactile_mode: none
+
+action_chunk: 16
+# Slow tick (VLM + action expert, new chunk) every exec_horizon policy steps (<= action_chunk).
+exec_horizon: 16
+# Fast tick (tactile refinement of the current chunk) every fast_every policy steps.
+fast_every: 4
+# Uniform mean of the slow chunk and every fast-refined chunk since it (upstream hardware eval default,
+# use_temporal_aggregation + temporal_agg_k 0); false = each refined chunk replaces the current one.
+fast_aggregate: false
+# Chunk-transition smoothing (0 / null = off). chunk_blend_steps K cross-fades the first K
+# actions of each new chunk from the previous chunk's unexecuted tail (use exec_horizon <
+# action_chunk so a tail exists) or, otherwise, from the last executed action.
+chunk_blend_steps: 0
+# Per-step, per-joint limit (rad) on target changes; null = off.
+max_step_delta: null
+# Wrist-path smoothing before IK (eef62abs checkpoints), Savitzky-Golay window (odd, 0 = off): each tick
+# smooths the wrist targets it emits with the last window // 2 sent targets and the next window // 2 of the
+# chunk (needs exec_horizon + window // 2 <= action_chunk).  7 brings the wrist / elbow jitter to the teleop level.
+wrist_smooth_window: 0
+# Euler steps of the action-expert flow.
+num_flow_steps: 10
+# Images are resized to [W, H] before the VLM (T-Rex default 384x288).
+image_size: [384, 288]
+# Slow (head) camera, first available wins; wrist cameras are the fast stream.
+# cam_stereo_left is sent by both the plain REMOTE client and the tactile client, and
+# matches T-Rex's head-stereo-left camera — post-training data must use the same camera.
+head_cameras: [cam_stereo_left]
+use_wrist_cameras: true
+use_robot_state: false
+# Clip denormalized actions to the dataset q01/q99 range.
+clip_actions: true
+# Optional fixed instruction; empty = use the task description from the env.
+instruction_override: ""
+
+robot_key: multi_iiwa7_with_sharpa
+use_active_dof: true

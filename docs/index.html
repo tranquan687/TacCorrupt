@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When Touch Lies: Tactile Faults in Dexterous Policies and Torque-Based Mitigation</title>
+<meta name="description" content="TacCorrupt: tactile sensor faults for visuo-tactile dexterous policies, and the Torque-Verified Contact Gate (TVCG), a test-time repair that needs no retraining.">
+<style>
+  :root {
+    --ink: #1f2328; --muted: #59636e; --rule: #d8dee4; --bg: #ffffff; --panel: #f6f8fa;
+    --accent: #2f5fa7; --bad: #b4462f; --good: #2f7d4f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #e6edf3; --muted: #9aa4af; --rule: #30363d; --bg: #0f1216; --panel: #161b22;
+            --accent: #7aa7e8; --bad: #e88a74; --good: #73c193; }
+    img.fig { background: #fff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 17px/1.6 "Helvetica Neue", Arial, "Liberation Sans", sans-serif; font-weight: 400; }
+  main { max-width: 980px; margin: 0 auto; padding: 48px 24px 80px; }
+  h1 { font-size: 34px; line-height: 1.25; font-weight: 500; margin: 0 0 12px; text-align: center; }
+  h2 { font-size: 24px; font-weight: 500; margin: 56px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--rule); }
+  h3 { font-size: 19px; font-weight: 500; margin: 28px 0 8px; }
+  p { margin: 0 0 14px; }
+  .authors, .venue { text-align: center; color: var(--muted); margin: 4px 0; }
+  .links { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin: 22px 0 30px; }
+  .links a { color: var(--ink); text-decoration: none; border: 1px solid var(--rule); border-radius: 999px;
+             padding: 7px 18px; background: var(--panel); }
+  .links a:hover { border-color: var(--accent); color: var(--accent); }
+  figure { margin: 24px 0; }
+  img.fig { width: 100%; height: auto; display: block; border-radius: 4px; }
+  figcaption { color: var(--muted); font-size: 15px; margin-top: 8px; }
+  .tldr { background: var(--panel); border-left: 3px solid var(--accent); padding: 14px 18px; border-radius: 0 4px 4px 0; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 18px 0; }
+  .card { border: 1px solid var(--rule); border-radius: 6px; padding: 16px 18px; background: var(--panel); }
+  .card .num { font-size: 30px; line-height: 1.2; color: var(--accent); }
+  .card .lab { color: var(--muted); font-size: 15px; }
+  .tablewrap { overflow-x: auto; margin: 14px 0 6px; }
+  table { border-collapse: collapse; font-size: 15px; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+  th { font-weight: 500; color: var(--muted); }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { border-bottom: 1px solid var(--ink); }
+  tr.sep td { border-top: 1px solid var(--ink); }
+  td.best { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  td.ours, th.ours { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  table.left th, table.left td { text-align: left; }
+  .note { color: var(--muted); font-size: 14px; }
+  .heat td.c { color: #1f2328; }
+  pre { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px;
+        overflow-x: auto; font-size: 14px; line-height: 1.5; }
+  code { font-family: "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace; }
+  ul { padding-left: 22px; margin: 0 0 14px; }
+  li { margin: 4px 0; }
+  a { color: var(--accent); }
+  footer { color: var(--muted); font-size: 14px; text-align: center; margin-top: 64px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>When Touch Lies: Tactile Faults in Dexterous Policies and Torque-Based Mitigation</h1>
+<p class="authors">Anonymous authors</p>
+<p class="venue">Under review</p>
+
+<div class="links">
+  <a href="#" aria-disabled="true">Paper (coming soon)</a>
+  <a href="https://github.com/">Code</a>
+  <a href="#results">Results</a>
+  <a href="#bibtex">BibTeX</a>
+</div>
+
+<figure>
+  <img class="fig" src="static/hero.jpg" alt="Left: a stuck fingertip pad reports constant contact; the frozen policy keeps the hand open and knocks over a can. Right: TVCG checks the pad against joint torques and passes the corrected signal; the policy grasps the milk box.">
+  <figcaption>A stuck tactile pad (left) makes a frozen policy act as if the grasp has already closed. TVCG checks
+  each pad against a contact estimate from the finger's joint torques (right). The policy then receives a signal that
+  matches the physics and grasps the box.</figcaption>
+</figure>
+
+<p class="tldr"><span style="color:var(--accent)">TL;DR</span> Visuo-tactile policies that gain little from touch on
+healthy sensors can be disabled by a single stuck or drifting tactile pad. Checking each pad against the finger's
+joint torques before the policy sees it recovers most of the lost success. The policy is not retrained.</p>
+
+<h2>Abstract</h2>
+<p>Visuo-tactile manipulation policies are trained on clean tactile signals, but real tactile sensors drift, saturate,
+lose taxels and get stuck. We present TacCorrupt, a closed-loop protocol that injects standard sensor faults into the
+tactile input of a policy at controlled severities, and use it in simulation to study three visuo-tactile dexterous
+policies. Touch adds little to their success on healthy sensors, yet faults that report a false contact or a growing
+offset can disable them, so a clean comparison with and without touch hides the main deployment risk. To mitigate
+these faults without retraining, we propose the Torque-Verified Contact Gate (TVCG), which estimates each fingertip's
+contact from the finger's joint torques and passes the tactile reading to the frozen policy only while the two agree.
+TVCG recovers most of the success lost to such faults, compares favourably with fault-augmented retraining, and
+transfers across policies and tasks without retuning. It requires a reliable torque channel and does not repair faults
+that remain physically consistent, such as delays.</p>
+
+<h2>TacCorrupt: eight tactile faults</h2>
+<p>TacCorrupt sits between the simulator and a frozen policy and corrupts the tactile observation at every step. Joint
+torques are never corrupted. Each fault has five severities scaled to the spread of the demonstration signals. Every
+method sees the same initial states and fault draws, so all comparisons are paired. We study DeCAL, ViTacFormer and
+T-Rex on Bench2Dex, a bimanual benchmark with two dexterous hands and ten fingertip tactile pads.</p>
+<div class="tablewrap">
+<table class="left">
+  <thead><tr><th>Effect</th><th>Fault</th><th>What the policy receives</th><th>Severity s = 1 &rarr; 5</th></tr></thead>
+  <tbody>
+    <tr><td>False contact</td><td>stuck value&dagger;</td><td>constant 9&ndash;24 N on k pads</td><td>k = 1 &rarr; 10 pads</td></tr>
+    <tr><td></td><td>bias drift</td><td>offset growing over the episode</td><td>final offset 0.6 &rarr; 9.3 N</td></tr>
+    <tr class="sep"><td>Missing contact</td><td>site loss</td><td>zero on k pads</td><td>k = 1 &rarr; 10 pads</td></tr>
+    <tr><td></td><td>taxel dropout</td><td>zero at random steps</td><td>p = 0.1 &rarr; 0.9 per step</td></tr>
+    <tr><td></td><td>saturation&dagger;</td><td>clipped, coarsely quantised reading</td><td>range 80 &rarr; 10 %</td></tr>
+    <tr class="sep"><td>Timing or shape</td><td>latency&dagger;</td><td>reading from d steps ago</td><td>50 ms &rarr; 1 s</td></tr>
+    <tr><td></td><td>hysteresis&dagger;</td><td>reading lags the load</td><td>lag factor 0.5 &rarr; 0.95</td></tr>
+    <tr><td></td><td>crosstalk</td><td>mixed with neighbouring pads</td><td>mixing 0.1 &rarr; 0.5</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="note">&dagger; held out from the fault-augmented (FA) training baselines.</p>
+
+<h2>Torque-Verified Contact Gate</h2>
+<figure>
+  <img class="fig" src="static/tvcg.png" alt="TVCG in four steps: a contact net reads joint torques and angles; its contact probability is compared with the tactile reading; a pad is trusted only after three agreeing steps and latched out after ten disagreeing steps; untrusted pads receive the torque estimate.">
+</figure>
+<p>For each fingertip pad, two small MLPs read the torques and angles of that finger's joints and output a contact
+probability and a wrench estimate. They are trained on clean replays of the demonstrations and never see the tactile
+signal or the policy. A tactile reading reaches the policy only after it has agreed with the torque estimate for three
+consecutive steps. A pad that reports a contact the torques cannot explain (phantom), or misses one they do explain
+(missing), for ten consecutive steps is marked faulty for the rest of the episode. Untrusted pads receive the torque
+estimate. The policy is unchanged.</p>
+
+<h2 id="results">Results</h2>
+
+<div class="cards">
+  <div class="card"><div class="num">0 &rarr; 21</div><div class="lab">DeCAL successes out of 50 with all ten pads stuck, without and with TVCG (clean: 25)</div></div>
+  <div class="card"><div class="num">21% &rarr; 45%</div><div class="lab">DeCAL success averaged over seven faults at the highest severity, without and with TVCG</div></div>
+  <div class="card"><div class="num">0 &rarr; 34</div><div class="lab">stuck pads on a new task (gelatin stage), contact net applied zero-shot (clean: 36)</div></div>
+</div>
+
+<h3>Faults that report a false contact are catastrophic</h3>
+<p>Closed-loop successes out of 50 paired episodes on the milk-box stage. One stuck pad cuts DeCAL from 25 to 9
+and ViTacFormer from 27 to 15. Bias drift drives DeCAL to 0 from s = 3. Erased contact hurts DeCAL but not
+ViTacFormer. Our fine-tuned T-Rex reacts neither to removing touch nor to corrupting it, which suggests that it
+disregards its tactile inputs.</p>
+<div class="tablewrap">
+<table class="heat" id="rq2">
+  <thead>
+    <tr><th></th><th colspan="3" style="text-align:center">DeCAL</th><th colspan="3" style="text-align:center">ViTacFormer</th><th colspan="3" style="text-align:center">T-Rex</th></tr>
+    <tr><th>fault</th><th>s=1</th><th>3</th><th>5</th><th>1</th><th>3</th><th>5</th><th>1</th><th>3</th><th>5</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>clean</td><td colspan="3" style="text-align:center">25</td><td colspan="3" style="text-align:center">27</td><td colspan="3" style="text-align:center">36</td></tr>
+    <tr class="sep" data-v="9 0 0 15 4 0 37 34 38"><td>stuck value&dagger;</td></tr>
+    <tr data-v="24 0 0 24 10 2 40 42 36"><td>bias drift</td></tr>
+    <tr data-v="28 20 4 26 26 30 35 39 35"><td>site loss</td></tr>
+    <tr data-v="22 15 7 31 30 36 34 32 34"><td>taxel dropout</td></tr>
+    <tr data-v="26 17 6 29 31 30 33 39 38"><td>saturation&dagger;</td></tr>
+    <tr data-v="22 26 11 27 30 37 31 33 35"><td>latency&dagger;</td></tr>
+    <tr data-v="28 23 21 28 32 29 34 35 35"><td>hysteresis&dagger;</td></tr>
+    <tr data-v="25 24 25 27 29 32 37 36 36"><td>crosstalk</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="note">Cell shading: lighter = fewer successes. Touch on healthy sensors adds 3&ndash;7 successes on this
+stage (DeCAL 25 vs. 18, ViTacFormer 27 vs. 24, T-Rex 36 vs. 33 without touch).</p>
+
+<h3>TVCG repairs false and missing contact without retraining</h3>
+<figure>
+  <img class="fig" src="static/rollouts.jpg" alt="The same episode under DeCAL at 3 s and 6 s: clean sensors (box in hand), all pads stuck (hand stays open, can knocked over), all pads stuck with TVCG (box in hand).">
+  <figcaption>The same episode (identical seed) under DeCAL. With all ten pads stuck, the hand stays open and knocks
+  over a can. With the stuck signal passed through TVCG, the frozen policy behaves as it does with clean
+  sensors.</figcaption>
+</figure>
+<p>DeCAL on the milk-box stage, faults at s = 5. <em>Orig</em>: no protection. <em>Filter</em>: substitute the torque
+estimate only after a pad is detected as faulty. <em>FA-0.5 / FA-0.8</em>: DeCAL retrained with fault augmentation,
+keeping the clean tactile input with probability 0.5 / 0.8. <em>Torque</em>: always use the torque estimate.
+<em>TVCG</em>: ours.</p>
+<div class="tablewrap">
+<table>
+  <thead><tr><th>Condition</th><th>Orig</th><th>Filter</th><th>FA-0.5</th><th>FA-0.8</th><th>Torque</th><th class="ours">TVCG</th></tr></thead>
+  <tbody>
+    <tr><td>clean</td><td>25</td><td>25</td><td>21</td><td class="best">27</td><td>23</td><td class="ours">24</td></tr>
+    <tr class="sep"><td>stuck value&dagger;</td><td>0</td><td>0</td><td>14</td><td>2</td><td class="best">25</td><td class="ours">21</td></tr>
+    <tr><td>saturation&dagger;</td><td>6</td><td>20</td><td>21</td><td>9</td><td>25</td><td class="ours best">26</td></tr>
+    <tr><td>latency&dagger;</td><td>11</td><td>18</td><td>19</td><td>16</td><td class="best">22</td><td class="ours">18</td></tr>
+    <tr><td>hysteresis&dagger;</td><td>21</td><td class="best">22</td><td>14</td><td>18</td><td>18</td><td class="ours">19</td></tr>
+    <tr><td>bias drift</td><td>0</td><td>&ndash;</td><td>&ndash;</td><td>&ndash;</td><td class="best">24</td><td class="ours">17</td></tr>
+    <tr><td>bias drift, s = 3</td><td>0</td><td>15</td><td>24</td><td class="best">25</td><td>&ndash;</td><td class="ours">20</td></tr>
+    <tr><td>site loss</td><td>4</td><td>22</td><td>15</td><td>8</td><td>23</td><td class="ours best">25</td></tr>
+    <tr><td>taxel dropout</td><td>7</td><td>16</td><td>18</td><td>11</td><td>23</td><td class="ours best">25</td></tr>
+    <tr><td>crosstalk</td><td class="best">25</td><td class="best">25</td><td>22</td><td class="best">25</td><td>21</td><td class="ours best">25</td></tr>
+    <tr class="sep"><td>mean, 7 faults</td><td>10.6</td><td>17.6</td><td>17.6</td><td>12.7</td><td>22.4</td><td class="ours best">22.7</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="note">Successes out of 50 paired episodes. Underlined: best per row. &ndash;: not run. The mean is over the
+seven faults run for every method (bias drift at s = 5 excluded). The TVCG thresholds were set on this task.</p>
+
+<h3>The same contact net transfers across policies and tasks</h3>
+<div class="tablewrap">
+<table>
+  <thead>
+    <tr><th></th><th>ViTacFormer, milk box</th><th>DeCAL, gelatin (zero-shot)</th><th>DeCAL, brush</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>clean</td><td>28 &rarr; 30</td><td>36 &rarr; 35</td><td>13 &rarr; 13</td></tr>
+    <tr class="sep"><td>stuck value</td><td>0 &rarr; 27</td><td>0 &rarr; 34</td><td>0 &rarr; 13</td></tr>
+    <tr><td>bias drift</td><td>2 &rarr; 14</td><td>0 &rarr; 36</td><td>0 &rarr; 14</td></tr>
+    <tr><td>site loss</td><td>30 &rarr; 29</td><td>35 &rarr; 38</td><td>14 &rarr; 13</td></tr>
+    <tr><td>taxel dropout</td><td>33 &rarr; 30</td><td>35 &rarr; 35</td><td>15 &rarr; 16</td></tr>
+    <tr><td>saturation</td><td>28 &rarr; 31</td><td>35 &rarr; 36</td><td>15 &rarr; 11</td></tr>
+    <tr><td>latency</td><td>38 &rarr; 27</td><td>36 &rarr; 37</td><td>14 &rarr; 14</td></tr>
+    <tr><td>hysteresis</td><td>31 &rarr; 30</td><td>34 &rarr; 35</td><td>16 &rarr; 14</td></tr>
+    <tr><td>crosstalk</td><td>31 &rarr; 28</td><td>35 &rarr; 34</td><td>14 &rarr; 15</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="note">Successes out of 50, Orig &rarr; TVCG, faults at s = 5. ViTacFormer and gelatin use the milk-task
+contact net unchanged. Brush uses a contact net trained on replays of the baking-tray task.</p>
+
+<h2>Limitations</h2>
+<ul>
+  <li>TVCG needs a torque channel more reliable than the tactile one. With torque noise at the full per-joint torque
+  spread, it collapses (stuck pads: 20 &rarr; 5 of 50).</li>
+  <li>Faults whose output stays physically consistent, such as latency and hysteresis, are not repaired.</li>
+  <li>In the tasks studied, a zero tactile signal is often harmless. The results show that TVCG neutralises phantom
+  contact, not that it preserves a tactile benefit. All experiments are in simulation.</li>
+</ul>
+
+<h2>Code and data</h2>
+<p>The repository contains the <code>taccorrupt</code> package (faults and TVCG, NumPy only), the contact-net weights,
+the Bench2Dex evaluation protocol, fine-tuning code for the three policies, and the per-episode outcome of every
+closed-loop run in the paper, with a script that recomputes all tables.</p>
+<pre><code>from taccorrupt import TacCorrupt, TVCG
+
+fault = TacCorrupt("stuck_value", severity=5, seed=500000 + episode, f6_stats="assets/f6_stats_t26.json")
+gate = TVCG("assets/contact_net_t26.npz", mode="tvcg")
+f6_faulty, _ = fault.apply(None, f6)                       # [10 pads, 6] fingertip wrench
+f6_in, _, info = gate.step(f6_faulty, None, qeffort, qpos)  # feed f6_in to the frozen policy</code></pre>
+
+<h2 id="bibtex">BibTeX</h2>
+<pre><code>@inproceedings{taccorrupt2027,
+  title     = {When Touch Lies: Tactile Faults in Dexterous Policies and Torque-Based Mitigation},
+  author    = {Anonymous},
+  booktitle = {Under review},
+  year      = {2027}
+}</code></pre>
+
+<footer>Page released under the MIT license with the code.</footer>
+</main>
+<script>
+  // Fill and shade the RQ2 grid from data-v (single-hue ramp, lighter = fewer successes).
+  document.querySelectorAll("#rq2 tr[data-v]").forEach(function (tr) {
+    tr.dataset.v.split(" ").forEach(function (v) {
+      var td = document.createElement("td"), n = +v;
+      td.textContent = v; td.className = "c";
+      var l = 97 - 0.56 * n;                       // lightness 97% (0) to 69% (50)
+      td.style.background = "hsl(214, 55%, " + l + "%)";
+      tr.appendChild(td);
+    });
+  });
+</script>
+</body>
+</html>

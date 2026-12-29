@@ -1,0 +1,45 @@
+# DeCAL on the Bench2Dex policy server (policy/DeCAL/deploy_policy.py, decal env).
+# Eval: bash policy/TRex/eval_tactile_channels.sh TASK ROBOT_KEY f6 --policy DeCAL --ckpt <checkpoint dir> ...
+# (TACTILE_MODE f6 makes the client send the raw fingertip wrench; TacMaps are always captured.)
+policy_name: DeCAL
+task_name: 26_canned_food_tray_line_arrangement
+task_config: replay
+seed: 100000000
+instruction_type: unseen
+host: 127.0.0.1
+port: 9000
+episode_steps: 800
+warmup_steps: 60
+num_episodes: 0
+
+# lerobot checkpoint dir (…/checkpoints/<step> or its pretrained_model/ with config.json,
+# model.safetensors, train_config.json, stats.json).
+checkpoint_path: null
+dtype: bfloat16
+# Actions executed per query (chunk_size 50 = 2.5 s at 20 Hz).
+exec_horizon: 25
+# Language instruction; empty = the task's instruction sent by the client.  The t26 checkpoints were
+# trained on the replay HDF5 meta/instruction (convert_b2d_to_lerobot.py), which differs from the
+# scenes/<task>.yaml description the client sends (other objects, hands swapped), so the eval must
+# pass the training string; T-Rex / Pi0.5 train on the description itself.
+instruction_override: "Use the right hand to place the meat can and MSG onto the tray, use the left hand to place the tuna can and master chef can onto the tray."
+# Ablation: all-zero TacMaps and fingertip wrench.
+zero_tactile: false
+# Re-query diagnostics (see deploy_policy.py): flow-matching noise per query (fresh / episode / shift),
+# and refresh the model input only every obs_hold steps (0 = every query).
+noise_mode: fresh
+obs_hold: 0
+# Diagnostics: per-episode npz of every query's whole chunk, plus spread_seeds extra samples from the
+# same input every spread_every queries (episode unchanged).
+chunk_log_dir: null
+spread_seeds: 0
+spread_every: 1
+
+robot_key: multi_iiwa7_with_sharpa
+use_active_dof: true
+# Real-Time Chunking guidance (see deploy_policy.py): pin rtc_delay actions, soft-weight the rest of
+# the overlap with the previous chunk (rtc_soft > 0 cuts it), clip at rtc_beta.  Needs blend 0.
+rtc: false
+rtc_delay: 0
+rtc_soft: 0
+rtc_beta: 5.0

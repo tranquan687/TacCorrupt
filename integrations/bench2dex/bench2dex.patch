@@ -1,0 +1,406 @@
+diff --git a/benchmark/metric_tracker.py b/benchmark/metric_tracker.py
+index 1daefe4..4748c2e 100644
+--- a/benchmark/metric_tracker.py
++++ b/benchmark/metric_tracker.py
+@@ -503,6 +503,19 @@ class MetricTracker:
+     def success(self) -> bool:
+         return self._stable_success
+ 
++    def stage_currently_completed(self, stage_id: str) -> bool:
++        """Whether a stage's condition holds at the latest update (not latched)."""
++        if self._stage_tracker is None:
++            return False
++        return bool(self._stage_tracker._current_completed.get(stage_id, False))
++
++    def stage_condition_true(self, stage_id: str) -> bool:
++        """Whether a stage's own predicate holds at the latest update, ignoring depends_on (sub-task evals of a
++        stage whose dependencies are not reached in that sub-task, e.g. t32 place_brush)."""
++        if self._stage_tracker is None:
++            return False
++        return bool(self._stage_tracker._condition_true.get(stage_id, False))
++
+     @property
+     def trace(self) -> list[dict[str, Any]]:
+         return list(self._trace)
+diff --git a/benchmark/stage_tracker.py b/benchmark/stage_tracker.py
+index 8c59fbc..6f292e1 100644
+--- a/benchmark/stage_tracker.py
++++ b/benchmark/stage_tracker.py
+@@ -34,6 +34,7 @@ class StageTracker:
+         ]
+         self._completed: dict[str, bool] = {sid: False for sid in self._stage_ids}
+         self._current_completed: dict[str, bool] = {sid: False for sid in self._stage_ids}
++        self._condition_true: dict[str, bool] = {sid: False for sid in self._stage_ids}  # own predicate, no depends_on
+         self._first_step: dict[str, int | None] = {sid: None for sid in self._stage_ids}
+         self._ctx: dict[str, dict[str, Any]] = {sid: {"dt": dt} for sid in self._stage_ids}
+ 
+@@ -66,6 +67,7 @@ class StageTracker:
+                 self._completed[stage_id] = True
+                 self._first_step[stage_id] = int(sim_step)
+         self._current_completed = current_completed
++        self._condition_true = condition_true
+         return self._result()
+ 
+     def _resolve_current(
+diff --git a/main.py b/main.py
+index e6ba7f1..68f6088 100644
+--- a/main.py
++++ b/main.py
+@@ -1180,6 +1180,7 @@ def main() -> None:
+                         _wall_total / sim_step * 1000,
+                     )
+                 print(f"[INFO] Episode step limit reached: {args_cli.episode_steps}")
++                os._exit(0)
+                 break
+     except Exception as exc:
+         primary_error = exc
+diff --git a/policy/GR00T_n15_Tactile/run_policy.py b/policy/GR00T_n15_Tactile/run_policy.py
+index 77146f7..51aaf88 100644
+--- a/policy/GR00T_n15_Tactile/run_policy.py
++++ b/policy/GR00T_n15_Tactile/run_policy.py
+@@ -136,6 +136,15 @@ parser.add_argument("--anchor-dir", type=str, default=None,
+                          "Each inference episode cycles through anchors so generalization samples "
+                          "are not tied to a single episode. "
+                          "Overrides --anchor-hdf5 when both are given.")
++parser.add_argument("--init-state-frames", type=str, default=None,
++                    help="JSON {anchor HDF5 basename: frame}. With --anchor-dir, each episode starts from "
++                         "its anchor demo's recorded robot joints and object poses at that frame instead of "
++                         "home (sub-task evaluation, e.g. one stage of a long task). Anchors missing from "
++                         "the JSON start from home.")
++parser.add_argument("--success-stage", type=str, default=None,
++                    help="Sub-task evaluation: an episode succeeds (and early-stops, and is recorded under "
++                         "success/) once this metrics stage id has held for the terminal dwell time, "
++                         "instead of the full-task stable success.")
+ parser.add_argument("--early-stop", action=argparse.BooleanOptionalAction, default=True,
+                     help="Enable early stopping on stable success (default: enabled; use --no-early-stop for fixed-horizon runs).")
+ parser.add_argument("--output-dir", type=str, default=None,
+@@ -377,6 +386,12 @@ from utils.policy_timing import should_query_policy  # noqa: E402
+ from robots.active_dof_utils import get_active_dof_info, get_active_dof_info_for_runtime, select_active, expand_to_full  # noqa: E402
+ 
+ _active_dof_info = None  # set once at init when --active-dof is enabled
++# TREX_FINGERTIP_F6=1: also send the simulated fingertip wrench (policy/TRex/fingertip_f6.py)
++# as observation["tactile_f6"] ([10, 6], mean over the physics steps of each policy frame).
++_FINGERTIP_F6 = os.environ.get("TREX_FINGERTIP_F6", "").strip().lower() in {"1", "true", "yes", "on"}
++# HACO_JOINT_EFFORT=1: also send the PhysX applied joint torque (the robot/qeffort of the demos,
++# collector/state_reader.py) as observation["qeffort"], in the policy qpos layout.
++_JOINT_EFFORT = os.environ.get("HACO_JOINT_EFFORT", "").strip().lower() in {"1", "true", "yes", "on"}
+ from utils.runtime_helpers import (  # noqa: E402
+     classify_interactive_objects,
+     write_articulation_targets,
+@@ -840,11 +855,17 @@ def _build_tactile_policy_obs(
+         tactile_capture.get("tacmap"), dict
+     ):
+         raise RuntimeError("TacMapRig capture did not return a tactile 'tacmap' mapping")
+-    return {
++    obs = {
+         "qpos": _policy_qpos(robot_art, robot_state),
+         "images": images,
+         "tactile": tactile_capture["tacmap"],
+     }
++    if tactile_capture.get("f6") is not None:
++        obs["tactile_f6"] = tactile_capture["f6"]
++    if _JOINT_EFFORT:
++        effort = robot_art.data.applied_torque[0].cpu().numpy().astype(np.float32)
++        obs["qeffort"] = select_active(effort, _active_dof_info) if _active_dof_info is not None else effort
++    return obs
+ 
+ 
+ def _camera_frame_issue(frame) -> str | None:
+@@ -1053,6 +1074,68 @@ def _reset_policy(policy, *, seed: int | None = None) -> None:
+         ).to(policy.device)
+ 
+ 
++def _apply_recorded_init_state(
++    *,
++    hdf5_path: str,
++    frame: int,
++    robot_art,
++    interactive_objects: dict,
++    articulation_hold_targets: dict,
++    pre_step_hooks: list,
++    controlled_articulations,
++    sim,
++    camera_rig,
++    physics_dt: float,
++    render: bool,
++    settle_steps: int = 10,
++) -> None:
++    """Teleport robot joints and object poses to a recorded demo frame (velocities zeroed).
++
++    The robot is then held at the recorded joints for a few physics steps so released
++    objects settle before the first observation.
++    """
++    import h5py
++
++    with h5py.File(hdf5_path, "r") as f:
++        names = [n.decode() if isinstance(n, bytes) else str(n) for n in f["robot/joint_names"][:]]
++        qpos_rec = f["robot/qpos"][frame]
++        poses = {
++            obj_id: f[f"objects/{obj_id}/pose_world"][frame]
++            for obj_id in f["objects"].keys()
++        }
++
++    lookup = {n: i for i, n in enumerate(robot_art.data.joint_names)}
++    qpos = robot_art.data.default_joint_pos.clone()
++    mapped = 0
++    for h, n in enumerate(names):
++        if n in lookup:
++            qpos[0, lookup[n]] = float(qpos_rec[h])
++            mapped += 1
++    robot_art.write_joint_state_to_sim(qpos, torch.zeros_like(qpos))
++    articulation_hold_targets[id(robot_art)] = qpos.clone()
++
++    placed = []
++    for obj_id, p in poses.items():
++        obj = interactive_objects.get(obj_id)
++        if obj is None or not hasattr(obj, "write_root_pose_to_sim"):
++            continue
++        # HDF5 pose_world is xyz + quat xyzw; Isaac Lab takes xyz + quat wxyz.
++        pose_wxyz = torch.tensor([[p[0], p[1], p[2], p[6], p[3], p[4], p[5]]],
++                                 dtype=torch.float32, device=sim.device)
++        obj.write_root_pose_to_sim(pose_wxyz)
++        if hasattr(obj, "write_root_velocity_to_sim"):
++            obj.write_root_velocity_to_sim(torch.zeros((1, 6), dtype=torch.float32, device=sim.device))
++        placed.append(obj_id)
++
++    for _ in range(settle_steps):
++        for _hook in pre_step_hooks:
++            _hook()
++        write_articulation_targets(controlled_articulations, articulation_hold_targets)
++        _step_sim_with_mounted_camera_sync(sim, camera_rig, interactive_objects, physics_dt, render=render)
++    print(f"  [init-state] {os.path.basename(hdf5_path)} frame {frame}: "
++          f"{mapped}/{len(names)} joints, objects {placed}", flush=True)
++
++
+ _skip_episode_event = threading.Event()
+ 
+ 
+@@ -1140,6 +1223,7 @@ def _run_episode_impl(
+     )
+     camera_rig = None
+     tactile_rig = None
++    f6_rig = None
+     object_ids = sorted((runtime.get("asset_local_bbox") or {}).keys())
+     if not object_ids:
+         object_ids = sorted(obj_id for obj_id in interactive_objects.keys() if obj_id != "global_robot")
+@@ -1202,10 +1286,21 @@ def _run_episode_impl(
+         )
+         _sensor_owner.tactile_rig = tactile_rig
+         _validate_tactile_rig(policy, tactile_rig)
++        if _FINGERTIP_F6:
++            # Contact sensors must exist before sim.reset(); filtered against the task objects
++            # as in policy/TRex/f6_sim/replay_f6.py (training data).
++            from policy.TRex.fingertip_f6 import FingertipF6Rig
++            f6_rig = FingertipF6Rig(
++                robot_prim_path,
++                [object_prim_paths[o] for o in object_ids if o in object_prim_paths],
++            )
+     except Exception:
+         _sensor_owner.close()
+         raise
+     print(f"[ep {episode_idx}] TacMap sites: {list(tactile_rig.site_names)}", flush=True)
++    if f6_rig is not None:
++        print(f"[ep {episode_idx}] Fingertip F6: {len(f6_rig.sensors)} pads, {len(f6_rig.filters)} filter objects",
++              flush=True)
+ 
+     _log_memory(f"ep {episode_idx} before initialize_scene_runtime_state/sim.reset", args.device)
+     try:
+@@ -1269,6 +1364,8 @@ def _run_episode_impl(
+         camera_rig.set_robot_articulation(robot_art)
+         camera_rig.initialize_after_reset()
+         tactile_rig.initialize_after_reset(robot_art)
++        if f6_rig is not None:
++            f6_rig.initialize_after_reset(robot_art)
+ 
+         # Reindex active DOF info to match the runtime joint order from Isaac Sim.
+         # The URDF parse order may differ from the articulation joint order.
+@@ -1345,6 +1442,21 @@ def _run_episode_impl(
+                 physics_dt,
+                 render=args.render_every_physics_step,
+             )
++        _init_state = getattr(args, "_init_state", None)
++        if _init_state is not None:
++            _apply_recorded_init_state(
++                hdf5_path=_init_state[0],
++                frame=_init_state[1],
++                robot_art=robot_art,
++                interactive_objects=interactive_objects,
++                articulation_hold_targets=articulation_hold_targets,
++                pre_step_hooks=pre_step_hooks,
++                controlled_articulations=controlled_articulations,
++                sim=sim,
++                camera_rig=camera_rig,
++                physics_dt=physics_dt,
++                render=args.render_every_physics_step,
++            )
+     except Exception:
+         _sensor_owner.close()
+         raise
+@@ -1358,6 +1470,9 @@ def _run_episode_impl(
+         _render_camera_sample(sim, camera_rig)
+         preflight_frames = _capture_complete_camera_set(camera_rig, sim, physics_dt)
+         preflight_tactile = tactile_rig.capture(dt=physics_dt)
++        if f6_rig is not None:
++            # Read once: checks the sensors and starts the first frame's average from here.
++            preflight_tactile["f6"] = f6_rig.capture()["f6"]
+         _build_tactile_policy_obs(
+             preflight_frames,
+             preflight_tactile,
+@@ -1429,6 +1544,11 @@ def _run_episode_impl(
+     _queued_actions = deque()
+     _last_obs = None  # last valid obs dict (reused between camera captures)
+     _success = False
++    _success_stage = getattr(args, "success_stage", None)
++    # 2026-12-10: B2D_SUCCESS_STAGE_NODEPS=1 -> the success stage counts on its own predicate, ignoring depends_on
++    _stage_nodeps = os.environ.get("B2D_SUCCESS_STAGE_NODEPS", "0") == "1"
++    _stage_hold_s = 0.0
++    _stage_dwell_s = float(((metrics_spec or {}).get("terminal") or {}).get("dwell_time_s", 0.5))
+     _success_step = -1
+     _success_ctx: dict = {}
+     _policy_query_count = 0
+@@ -1493,6 +1613,8 @@ def _run_episode_impl(
+                     _render_camera_sample(sim, camera_rig)
+                 frames = _capture_complete_camera_set(camera_rig, sim, physics_dt)
+                 tactile_capture = tactile_rig.capture(dt=physics_dt)
++                if f6_rig is not None:
++                    tactile_capture["f6"] = f6_rig.capture()["f6"]
+                 if rgb_ok:
+                     obs = _build_tactile_policy_obs(
+                         frames,
+@@ -1599,6 +1721,8 @@ def _run_episode_impl(
+                 render=args.render_every_physics_step,
+             )
+             _last_step = step
++            if f6_rig is not None:
++                f6_rig.update(physics_dt)
+ 
+             # Throttle to real-time pace when --realtime is set
+             if _next_step_wall is not None:
+@@ -1632,7 +1756,21 @@ def _run_episode_impl(
+                     joint_limits=_joint_limits,
+                     joint_command=_latest_joint_command,
+                 )
+-                if metric_tracker.success:
++                if _success_stage is not None:
++                    if (metric_tracker.stage_condition_true(_success_stage) if _stage_nodeps
++                            else metric_tracker.stage_currently_completed(_success_stage)):
++                        _stage_hold_s += physics_dt
++                        if not _success and _stage_hold_s >= _stage_dwell_s:
++                            _success = True
++                            _success_step = step
++                            _policy_query_count_at_stable_success = _policy_query_count
++                            print(f"  [ep {episode_idx}] STAGE {_success_stage} SUCCESS at step {step}!",
++                                  flush=True)
++                            if not no_early_stop:
++                                break
++                    else:
++                        _stage_hold_s = 0.0
++                elif metric_tracker.success:
+                     if not _success:
+                         _success = True
+                         _success_step = step
+@@ -1726,11 +1864,14 @@ def _run_episode_impl(
+               f"latched_stage_completion_rate={mr.latched_stage_completion_rate:.2f} "
+               f"task_efficiency={mr.task_efficiency} safety_violation_step_rate={mr.safety_violation_step_rate or 0:.3f}", flush=True)
+         _early_stop_enabled = bool(getattr(args, "early_stop", True))
+-        _episode_success = (
+-            bool(mr.stable_success)
+-            if _early_stop_enabled
+-            else bool(mr.at_end_success_budget)
+-        )
++        if _success_stage is not None:
++            _episode_success = bool(_success)
++        else:
++            _episode_success = (
++                bool(mr.stable_success)
++                if _early_stop_enabled
++                else bool(mr.at_end_success_budget)
++            )
+         episode_result = EpisodeResult(
+             scene=args.task,
+             episode_index=episode_idx,
+@@ -1841,6 +1982,7 @@ def _run_episode_impl(
+     except Exception as exc:
+         print(f"  [WARN] Failed to close ContactSensorReader: {exc}", flush=True)
+     _sensor_owner.close()
++    f6_rig = None
+     try:
+         del frames, obs, _last_obs, _current_action, metric_tracker, _contact_reader, tactile_rig, camera_rig
+     except UnboundLocalError:
+@@ -2076,6 +2218,17 @@ def main() -> None:
+                 "Only inv_cov can run without an anchor episode."
+             )
+ 
++        # --init-state-frames: per-anchor start frame (recorded poses only match an unperturbed scene)
++        _init_state_frames: dict = {}
++        if args_cli.init_state_frames:
++            if not args_cli.anchor_dir or generalization_profile != "none":
++                raise ValueError("--init-state-frames requires --anchor-dir and --generalization-profile none")
++            import json as _json_init
++            with open(args_cli.init_state_frames) as _fp:
++                _init_state_frames = {str(k): int(v) for k, v in _json_init.load(_fp).items()}
++            print(f"[init] Init-state frames: {len(_init_state_frames)} anchors from {args_cli.init_state_frames}",
++                  flush=True)
++
+         generalization_enabled = True
+         if generalization_enabled:
+             print(f"[INFO] Scene generalization enabled: {gen_cfg_path}")
+@@ -2238,6 +2391,12 @@ def main() -> None:
+             if _anchor_samples:
+                 _anchor_idx = (episode_idx - 1) % len(_anchor_samples)
+                 _ep_anchor = _anchor_samples[_anchor_idx]
++            args_cli._init_state = None
++            if _init_state_frames and _anchor_idx is not None:
++                _ep_anchor_path = _all_episodes[_anchor_idx]
++                _frame = _init_state_frames.get(os.path.basename(_ep_anchor_path))
++                if _frame is not None:
++                    args_cli._init_state = (_ep_anchor_path, _frame)
+ 
+             if generalization_profile == "none" and _ep_anchor is not None:
+                 scene_generalization_sample = copy.deepcopy(_ep_anchor)
+diff --git a/policy/GR00T_n15_Tactile/tactile_deployment.py b/policy/GR00T_n15_Tactile/tactile_deployment.py
+index d622f9d..05263e7 100644
+--- a/policy/GR00T_n15_Tactile/tactile_deployment.py
++++ b/policy/GR00T_n15_Tactile/tactile_deployment.py
+@@ -191,7 +191,7 @@ class RemoteGR00TTactileDeployment:
+         if not isinstance(images, dict) or not isinstance(tactile, dict):
+             raise ValueError("observation must contain image and tactile mappings")
+         qpos = np.asarray(observation.get("qpos"), dtype=np.float32).reshape(-1)
+-        return {
++        remote = {
+             "joint_action": {"vector": qpos},
+             "observation": {
+                 "cam_stereo_left": {"rgb": images["cam_stereo_left"]},
+@@ -202,6 +202,11 @@ class RemoteGR00TTactileDeployment:
+             "tactile": {"tacmap": tactile},
+             "language": prompt,
+         }
++        if observation.get("tactile_f6") is not None:  # simulated fingertip wrench [10, 6]
++            remote["tactile_f6"] = np.asarray(observation["tactile_f6"], dtype=np.float32)
++        if observation.get("qeffort") is not None:  # applied joint torque (HACO_JOINT_EFFORT=1)
++            remote["qeffort"] = np.asarray(observation["qeffort"], dtype=np.float32)
++        return remote
+ 
+     def get_action(self, observation: dict[str, Any]):
+         return self.client.get_action(self._remote_observation(observation, self.prompt))
+diff --git a/script/policy_model_server.py b/script/policy_model_server.py
+index 2c59e7e..23a4d9d 100644
+--- a/script/policy_model_server.py
++++ b/script/policy_model_server.py
+@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
+ from script.config_utils import build_config_parser, load_config_with_overrides
+ from script.policy_rpc import recv_message, send_message
+ from script.policy_sessions import load_policy_session
++from taccorrupt.session import maybe_wrap  # TacCorrupt faults / TVCG, configured by TAC_* environment variables
+ 
+ 
+ class PolicyModelServer:
+@@ -121,7 +122,7 @@ def main() -> None:
+     policy_name = config["policy_name"]
+     host = str(config.get("host") or "127.0.0.1")
+     port = int(config.get("port") or 9000)
+-    session = load_policy_session(policy_name, config)
++    session = maybe_wrap(load_policy_session(policy_name, config))
+     server = PolicyModelServer(session, host, port)
+     try:
+         server.serve_forever()

@@ -1,0 +1,1149 @@
+diff --git a/qwen_vla/lora.py b/qwen_vla/lora.py
+new file mode 100644
+index 0000000..bba3cd2
+--- /dev/null
++++ b/qwen_vla/lora.py
+@@ -0,0 +1,322 @@
++"""
++Minimal, dependency-free LoRA for the T-Rex MoT backbone.
++
++Why not `peft`?
++  The MoT backbone routes tokens to three experts by *parameter name suffix*
++  (`q_proj` / `q_proj_action` / `q_proj_tactile`, `mlp` / `mlp_action` /
++  `mlp_tactile`), and the rest of the codebase (train.py init logic,
++  test.py, Bench2Dex deploy_policy.py) loads `model.pt` by exact key name.
++  `peft` renames keys (`base_layer.weight`, `base_model.model.` prefix), which
++  would silently break all of that.  This module keeps every original key.
++
++How it works
++────────────
++  `LoRALinear` IS an `nn.Linear` (subclass).  It reuses the original `weight`
++  and `bias` Parameters (same tensor, same state_dict key) and only ADDS two
++  new parameters next to them:
++
++      <name>.weight   [out, in]   frozen, pretrained          (unchanged key)
++      <name>.lora_A   [r,   in]   trainable, kaiming init
++      <name>.lora_B   [out, r ]   trainable, ZERO init
++
++      y = x W^T + b + (alpha / r) · dropout(x) A^T B^T
++
++  Because lora_B starts at zero, the model output right after `apply_lora`
++  is bit-identical to the model before it (see scripts/test_lora.py).
++
++Saving
++──────
++  `merge_lora_state_dict(sd)` folds every adapter into its `weight`
++  (W ← W + (alpha/r)·B·A) and drops the `lora_*` keys.  The result has
++  exactly the same keys/shapes as a full-finetune checkpoint, so test.py and
++  deploy_policy.py load it unchanged.
++
++Debugging helpers
++─────────────────
++  • `lora_summary(model)`        – per-expert table: total / trainable / LoRA params.
++  • `set_lora_enabled(model, b)` – turn all adapters off/on at runtime
++                                    (off ⇒ exactly the frozen base model).
++  • `LoRALinear.extra_repr`      – `print(model)` shows r / alpha / enabled.
++  • scripts/test_lora.py         – CPU unit test of all the above.
++"""
++
++import math
++import re
++from typing import Dict, Iterable, List, Optional
++
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++# Expert names used everywhere in this file.
++EXPERTS = ("latent", "action", "tactile")
++
++# Linear sub-modules of one MoT decoder layer, grouped by kind.
++# Expert suffix ("" / "_action" / "_tactile") is appended by `_expert_of`.
++_ATTN_NAMES = ("q_proj", "k_proj", "v_proj", "o_proj")
++_MLP_NAMES  = ("gate_proj", "up_proj", "down_proj")
++
++# Only Linear layers inside the decoder stack are LoRA candidates.  The VLA
++# heads (x_embedder, final_layer, flare_proj, ...) are new modules and are
++# always trained in full.
++_LAYER_PREFIX_RE = re.compile(r"(^|\.)layers\.\d+\.")
++
++
++# ─── LoRA layer ──────────────────────────────────────────────────────────────
++
++class LoRALinear(nn.Linear):
++    """nn.Linear + low-rank adapter.  Keeps `weight` / `bias` keys intact."""
++
++    def __init__(self, in_features: int, out_features: int, bias: bool = True,
++                 r: int = 8, alpha: float = 16.0, dropout: float = 0.0,
++                 device=None, dtype=None):
++        super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
++        self._init_lora(r, alpha, dropout, device=device, dtype=dtype)
++
++    def _init_lora(self, r: int, alpha: float, dropout: float, device=None, dtype=None):
++        if r <= 0:
++            raise ValueError(f"LoRA rank must be > 0, got r={r}")
++        self.r = int(r)
++        self.alpha = float(alpha)
++        self.scaling = self.alpha / self.r
++        self.lora_enabled = True
++        self.lora_A = nn.Parameter(torch.empty(self.r, self.in_features, device=device, dtype=dtype))
++        self.lora_B = nn.Parameter(torch.zeros(self.out_features, self.r, device=device, dtype=dtype))
++        # Same init as the LoRA paper / peft: A ~ kaiming-uniform, B = 0.
++        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
++        self.lora_dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
++
++    @classmethod
++    def from_linear(cls, linear: nn.Linear, r: int, alpha: float, dropout: float = 0.0) -> "LoRALinear":
++        """Build a LoRALinear that SHARES `linear.weight` / `linear.bias`
++        (no copy, no new memory for the base weight)."""
++        w = linear.weight
++        # Construct on the meta device so nn.Linear.__init__ allocates nothing,
++        # then plug in the original Parameters.
++        new = cls.__new__(cls)
++        nn.Linear.__init__(new, linear.in_features, linear.out_features,
++                           bias=linear.bias is not None, device="meta")
++        new.weight = w
++        new.bias = linear.bias
++        new._init_lora(r, alpha, dropout, device=w.device, dtype=w.dtype)
++        new.train(linear.training)
++        return new
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        out = F.linear(x, self.weight, self.bias)
++        if not self.lora_enabled:
++            return out
++        lora = F.linear(F.linear(self.lora_dropout(x), self.lora_A), self.lora_B)
++        return out + lora * self.scaling
++
++    @torch.no_grad()
++    def delta_weight(self) -> torch.Tensor:
++        """(alpha/r)·B·A in fp32 – the update that merging adds to `weight`."""
++        return (self.lora_B.float() @ self.lora_A.float()) * self.scaling
++
++    def extra_repr(self) -> str:
++        return (f"{super().extra_repr()}, lora_r={self.r}, lora_alpha={self.alpha:g}, "
++                f"lora_enabled={self.lora_enabled}")
++
++
++# ─── Name → expert routing ───────────────────────────────────────────────────
++
++def expert_of(param_or_module_name: str) -> Optional[str]:
++    """Which MoT expert owns this parameter/module?
++
++    Returns "latent" / "action" / "tactile" for anything inside the decoder
++    stack or the backbone-level embed/norm, and None for everything else
++    (visual tower, VLA heads, VQ-VAE, deform encoder, ...).
++
++      model.layers.3.self_attn.q_proj.weight          → latent
++      model.layers.3.self_attn.q_proj_action.lora_A   → action
++      model.layers.3.mlp_tactile.down_proj.weight     → tactile
++      model.layers.3.input_layernorm_action.weight    → action
++      model.embed_tokens.weight / model.norm.weight   → latent
++      model.norm_tactile.weight                       → tactile
++      final_layer_tactile.mlp.fc2.weight              → None (VLA head)
++    """
++    n = param_or_module_name
++    # strip wrappers that DeepSpeed / torch.compile may add
++    for p in ("module.", "_orig_mod."):
++        if n.startswith(p):
++            n = n[len(p):]
++    in_layers = _LAYER_PREFIX_RE.search(n) is not None
++    in_backbone_top = n.startswith("model.embed_tokens") or re.match(r"^model\.norm(_\w+)?\.", n)
++    if not (in_layers or in_backbone_top):
++        return None
++    if "_action" in n:
++        return "action"
++    if "_tactile" in n:
++        return "tactile"
++    return "latent"
++
++
++def _is_lora_target(module_name: str, targets: Iterable[str]) -> bool:
++    """True if `module_name` is one of the attention/MLP Linear layers we adapt.
++
++    targets ⊆ {"attn", "mlp"}.
++    """
++    if _LAYER_PREFIX_RE.search(module_name) is None:
++        return False
++    leaf = module_name.rsplit(".", 1)[-1]               # e.g. "q_proj_action" / "gate_proj"
++    base_leaf = re.sub(r"_(action|tactile)$", "", leaf)  # → "q_proj" / "gate_proj"
++    if "attn" in targets and base_leaf in _ATTN_NAMES and ".self_attn." in module_name:
++        return True
++    if "mlp" in targets and base_leaf in _MLP_NAMES and re.search(r"\.mlp(_action|_tactile)?\.", module_name):
++        return True
++    return False
++
++
++# ─── Apply / toggle / merge ──────────────────────────────────────────────────
++
++def apply_lora(
++    model: nn.Module,
++    expert_cfg: Dict[str, Dict],
++    targets: Iterable[str] = ("attn", "mlp"),
++    verbose: bool = True,
++) -> List[str]:
++    """Replace target nn.Linear layers with LoRALinear, per expert.
++
++    expert_cfg : {"latent": {"r": 16, "alpha": 32, "dropout": 0.0}, "action": {...}, ...}
++                 Experts NOT present in the dict are left untouched (full
++                 train or frozen – decided by the caller).
++
++    Returns the list of replaced module names.
++
++    NOTE: call this AFTER all weight loading / copying / re-initialisation,
++    otherwise e.g. the tactile xavier re-init loop would also hit lora_B.
++    """
++    targets = tuple(targets)
++    replaced: List[str] = []
++    # Snapshot first – we mutate the module tree while iterating.
++    for name, module in list(model.named_modules()):
++        if type(module) is not nn.Linear:      # skip already-LoRA and non-Linear
++            continue
++        if not _is_lora_target(name, targets):
++            continue
++        exp = expert_of(name)
++        if exp not in expert_cfg:
++            continue
++        cfg = expert_cfg[exp]
++        parent_name, child_name = name.rsplit(".", 1)
++        parent = model.get_submodule(parent_name)
++        setattr(parent, child_name,
++                LoRALinear.from_linear(module, r=cfg["r"], alpha=cfg["alpha"],
++                                       dropout=cfg.get("dropout", 0.0)))
++        replaced.append(name)
++
++    if verbose:
++        per_exp = {e: sum(1 for n in replaced if expert_of(n) == e) for e in EXPERTS}
++        print(f"[LoRA] replaced {len(replaced)} Linear layers "
++              f"(targets={list(targets)}): {per_exp}")
++        for e, cfg in expert_cfg.items():
++            print(f"[LoRA]   {e:8s} r={cfg['r']:<4d} alpha={cfg['alpha']:<6g} "
++                  f"scaling={cfg['alpha'] / cfg['r']:.4g} dropout={cfg.get('dropout', 0.0)}")
++        if expert_cfg and not replaced:
++            raise RuntimeError("[LoRA] expert_cfg is non-empty but no layer matched – "
++                               "check module names / --lora_targets.")
++    return replaced
++
++
++def set_lora_enabled(model: nn.Module, enabled: bool, expert: Optional[str] = None) -> int:
++    """Turn adapters on/off at runtime (e.g. compare base vs. adapted output).
++
++    expert=None → all experts.  Returns how many layers were toggled.
++    """
++    n = 0
++    for name, m in model.named_modules():
++        if isinstance(m, LoRALinear) and (expert is None or expert_of(name) == expert):
++            m.lora_enabled = bool(enabled)
++            n += 1
++    return n
++
++
++def has_lora(model: nn.Module) -> bool:
++    return any(isinstance(m, LoRALinear) for m in model.modules())
++
++
++def lora_state_dict(sd: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
++    """Only the adapter tensors (lora_A / lora_B) of a full state dict."""
++    return {k: v for k, v in sd.items() if k.endswith(".lora_A") or k.endswith(".lora_B")}
++
++
++@torch.no_grad()
++def merge_lora_state_dict(
++    sd: Dict[str, torch.Tensor],
++    scalings: Dict[str, float],
++) -> Dict[str, torch.Tensor]:
++    """Return a NEW state dict with W ← W + scaling·B·A and no lora_* keys.
++
++    sd       : full state dict (e.g. accelerator.get_state_dict(model)).
++    scalings : {module_name: alpha/r} from `lora_scalings(model)`.  Module
++               names are matched after stripping a leading "module." so it
++               works with or without the DeepSpeed wrapper prefix.
++
++    The merge is done in fp32 and cast back to the weight dtype.
++    """
++    def _norm(k):
++        return k[len("module."):] if k.startswith("module.") else k
++    scal = {_norm(k): v for k, v in scalings.items()}
++
++    out = {k: v for k, v in sd.items() if not (k.endswith(".lora_A") or k.endswith(".lora_B"))}
++    n_merged = 0
++    for k in sd:
++        if not k.endswith(".lora_A"):
++            continue
++        prefix = k[: -len(".lora_A")]
++        A = sd[k]
++        B = sd[prefix + ".lora_B"]
++        W_key = prefix + ".weight"
++        if W_key not in out:
++            raise KeyError(f"[LoRA merge] {W_key} missing from state dict")
++        s = scal.get(_norm(prefix))
++        if s is None:
++            raise KeyError(f"[LoRA merge] no scaling recorded for {prefix}")
++        W = out[W_key]
++        delta = (B.float().to(W.device) @ A.float().to(W.device)) * s
++        out[W_key] = (W.float() + delta).to(W.dtype)
++        n_merged += 1
++    print(f"[LoRA] merged {n_merged} adapters into base weights for saving.")
++    return out
++
++
++def lora_scalings(model: nn.Module) -> Dict[str, float]:
++    """{module_name: alpha/r} for every LoRALinear in the model."""
++    return {n: m.scaling for n, m in model.named_modules() if isinstance(m, LoRALinear)}
++
++
++# ─── Trainability + reporting ────────────────────────────────────────────────
++
++def lora_summary(model: nn.Module, print_fn=print) -> Dict[str, Dict[str, int]]:
++    """Print & return a per-group parameter table.
++
++    Groups: latent / action / tactile (backbone experts) + "other" (visual,
++    VLA heads, VQ-VAE ...).  For each: total, trainable, of which LoRA.
++    Use this to double-check that the freezing you intended is what happened.
++    """
++    rows = {g: {"total": 0, "trainable": 0, "lora": 0, "frozen_base": 0}
++            for g in (*EXPERTS, "other")}
++    for n, p in model.named_parameters():
++        g = expert_of(n) or "other"
++        is_lora = n.endswith(".lora_A") or n.endswith(".lora_B")
++        rows[g]["total"] += p.numel()
++        if p.requires_grad:
++            rows[g]["trainable"] += p.numel()
++            if is_lora:
++                rows[g]["lora"] += p.numel()
++        elif not is_lora:
++            rows[g]["frozen_base"] += p.numel()
++
++    print_fn("┌──────────┬───────────┬───────────┬───────────┬──────────┐")
++    print_fn("│ group    │ total (M) │ train (M) │  LoRA (M) │ train %  │")
++    print_fn("├──────────┼───────────┼───────────┼───────────┼──────────┤")
++    for g, r in rows.items():
++        pct = 100.0 * r["trainable"] / max(r["total"], 1)
++        print_fn(f"│ {g:8s} │ {r['total']/1e6:9.2f} │ {r['trainable']/1e6:9.2f} │ "
++                 f"{r['lora']/1e6:9.2f} │ {pct:7.2f}% │")
++    tot = sum(r["total"] for r in rows.values())
++    tr  = sum(r["trainable"] for r in rows.values())
++    print_fn("└──────────┴───────────┴───────────┴───────────┴──────────┘")
++    print_fn(f"  ALL: {tot/1e6:.1f}M total, {tr/1e6:.2f}M trainable ({100.0*tr/max(tot,1):.2f}%)")
++    return rows
+diff --git a/scripts/test.py b/scripts/test.py
+index e814952..ac2a5d6 100644
+--- a/scripts/test.py
++++ b/scripts/test.py
+@@ -720,7 +720,7 @@ def main(args):
+     n_fast_cams = 2 if args.action_dim > 31 else 1
+     dummy_fast  = [Image.new("RGB", (224, 224), color="black") for _ in range(n_fast_cams)]
+     dummy_state = np.zeros(args.action_dim, dtype=np.float32) if args.use_robot_state else None
+-    dummy_f6    = np.zeros((5, 6), dtype=np.float32) if args.use_tactile_vec else None
++    dummy_f6    = np.zeros((10, 6), dtype=np.float32) if args.use_tactile_vec else None
+     dummy_deform = np.zeros((5, 240, 240), dtype=np.float32) if args.use_tactile_deform else None
+ 
+     server = CascadedServer(args, model, processor, statistic)
+diff --git a/scripts/test.sh b/scripts/test.sh
+index 5173b8a..801df8b 100644
+--- a/scripts/test.sh
++++ b/scripts/test.sh
+@@ -4,16 +4,16 @@
+ # use_tactile_code, vqvae_codebook_size, cascaded_{total,split}_step, ...).
+ set -e
+ 
+-PROJECT_ROOT=/mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/code/T-Rex
++PROJECT_ROOT=${PROJECT_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
+ cd ${PROJECT_ROOT}/scripts
+ 
+-source /mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/code/miniconda3/bin/activate /mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/code/miniconda3/envs/dex_mot
+-export PATH=/mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/code/miniconda3/envs/dex_mot/bin:$PATH
+-export HF_HOME=/mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/huggingface
+-export PYTHONPATH=${PROJECT_ROOT}:$PYTHONPATH
+-export CUDA_VISIBLE_DEVICES=0
++# source /mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/code/miniconda3/bin/activate /mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/code/miniconda3/envs/dex_mot
++# export PATH=/mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/code/miniconda3/envs/dex_mot/bin:$PATH
++# export HF_HOME=/mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/huggingface
++# export PYTHONPATH=${PROJECT_ROOT}:$PYTHONPATH
++export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
+ 
+-MODEL_PATH="/mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/ckpts/dex_mot_expert/exp/t-rex_posttrain_flare/checkpoint-99-12345"
++MODEL_PATH=${MODEL_PATH:?set MODEL_PATH to a T-Rex checkpoint dir}
+ # Only needed if the checkpoint was trained with --use_tactile_code 1 (external VQ-VAE).
+ VQVAE_CKPT="/mnt/amlfs-02/shared/human_egocentric/dniu/Dex-MoT/mot_arch/ckpts/dex_mot_qwen/vqvae/vqvae_f6_w16_k64_finger/latest.pt"
+ PORT=5678
+diff --git a/scripts/test_lora.py b/scripts/test_lora.py
+new file mode 100644
+index 0000000..b62256c
+--- /dev/null
++++ b/scripts/test_lora.py
+@@ -0,0 +1,157 @@
++"""
++CPU sanity test for qwen_vla/lora.py on a TINY MoT backbone (no checkpoint,
++no GPU, ~seconds).  Run it after touching anything LoRA-related:
++
++    python scripts/test_lora.py
++
++Checks
++  1. Right after apply_lora the output is bit-identical (lora_B = 0).
++  2. Adapters land on the right experts / layers only.
++  3. Backward: gradients reach lora_A/lora_B, never the frozen base weight.
++  4. set_lora_enabled(False) gives back exactly the base model.
++  5. merge_lora_state_dict → same keys as the original checkpoint, and a
++     plain (non-LoRA) model loading it reproduces the LoRA model's output.
++"""
++
++import os, sys
++_PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if _PROJECT_DIR not in sys.path:
++    sys.path.insert(0, _PROJECT_DIR)
++
++import copy
++from types import SimpleNamespace
++
++import torch
++import torch.nn as nn
++
++from qwen_vla.modeling_qwen3vl_mot import Qwen3VLModelMoT
++from qwen_vla.lora import (LoRALinear, apply_lora, expert_of, lora_scalings,
++                           lora_summary, merge_lora_state_dict, set_lora_enabled)
++
++
++def tiny_config():
++    return SimpleNamespace(
++        hidden_size=64, intermediate_size=128, num_hidden_layers=2,
++        num_attention_heads=4, num_key_value_heads=2, head_dim=16,
++        attention_bias=False, attention_dropout=0.0, rms_norm_eps=1e-6,
++        vocab_size=100, pad_token_id=0, max_position_embeddings=512,
++        rope_theta=10000.0,
++        rope_scaling={"rope_type": "default", "mrope_section": [2, 3, 3]},  # sums to head_dim/2
++    )
++
++
++class TinyVLA(nn.Module):
++    """Mimics the naming of Qwen3VLVLAModel: backbone under `.model`, plus a head."""
++    def __init__(self, cfg):
++        super().__init__()
++        self.model = Qwen3VLModelMoT(cfg)
++        self.final_layer_tactile = nn.Linear(cfg.hidden_size, 7)   # VLA head → never LoRA
++
++    def forward(self, x, n_lat, n_act, n_tac):
++        L = x.shape[1]
++        assert L == n_lat + n_act + n_tac
++        pos = torch.arange(n_lat).view(1, 1, -1).expand(3, x.shape[0], -1)
++        out = self.model(
++            inputs_embeds=x, position_ids=pos,
++            latent_indexes=torch.arange(0, n_lat),
++            action_indexes=torch.arange(n_lat, n_lat + n_act),
++            tactile_indexes=torch.arange(n_lat + n_act, L),
++        ).last_hidden_state
++        return out
++
++
++def randomize_lora_B(model, std=0.05):
++    with torch.no_grad():
++        for m in model.modules():
++            if isinstance(m, LoRALinear):
++                m.lora_B.normal_(0, std)
++
++
++def main():
++    torch.manual_seed(0)
++    cfg = tiny_config()
++    base = TinyVLA(cfg).float().eval()
++    # give every param a non-trivial value (norm gains too)
++    with torch.no_grad():
++        for p in base.parameters():
++            p.normal_(0, 0.05) if p.ndim > 1 else p.uniform_(0.8, 1.2)
++    orig_sd = copy.deepcopy(base.state_dict())
++
++    x = torch.randn(2, 5 + 3 + 4, cfg.hidden_size)
++    args = (x, 5, 3, 4)
++    y_base = base(*args)
++
++    lora_cfg = {"latent": {"r": 4, "alpha": 8}, "action": {"r": 4, "alpha": 8},
++                "tactile": {"r": 16, "alpha": 32}}
++    model = copy.deepcopy(base)
++    replaced = apply_lora(model, lora_cfg, targets=("attn", "mlp"))
++
++    # ── 1. identical at init ────────────────────────────────────────────────
++    y0 = model(*args)
++    assert torch.equal(y0, y_base), "output changed right after apply_lora (lora_B must be 0)"
++    print("[ok] 1. output unchanged right after apply_lora")
++
++    # ── 2. routing ──────────────────────────────────────────────────────────
++    per_layer = 3 * (4 + 3)          # 3 experts × (4 attn + 3 mlp)
++    assert len(replaced) == cfg.num_hidden_layers * per_layer, len(replaced)
++    assert isinstance(model.model.layers[0].self_attn.q_proj_tactile, LoRALinear)
++    assert model.model.layers[0].self_attn.q_proj_tactile.r == 16
++    assert model.model.layers[0].mlp_action.down_proj.r == 4
++    assert type(model.final_layer_tactile) is nn.Linear
++    assert expert_of("model.layers.1.self_attn.q_norm_action.weight") == "action"
++    assert expert_of("model.layers.1.mlp.up_proj.lora_A") == "latent"
++    assert expert_of("model.embed_tokens.weight") == "latent"
++    assert expert_of("model.norm_tactile.weight") == "tactile"
++    assert expert_of("final_layer_tactile.weight") is None
++    assert expert_of("visual.blocks.0.attn.qkv.weight") is None
++    # original keys still present (no renaming)
++    sd_keys = set(model.state_dict().keys())
++    assert set(orig_sd.keys()) <= sd_keys
++    print("[ok] 2. adapters on the right experts, original keys preserved")
++
++    # ── 3. gradients only into adapters ─────────────────────────────────────
++    for n, p in model.named_parameters():
++        p.requires_grad = n.endswith(".lora_A") or n.endswith(".lora_B") or expert_of(n) is None
++    lora_summary(model)
++    randomize_lora_B(model)
++    model.train()
++    model(*args).pow(2).mean().backward()
++    q = model.model.layers[0].self_attn.q_proj_action
++    assert q.weight.grad is None, "frozen base weight received a gradient"
++    assert q.lora_A.grad is not None and q.lora_A.grad.abs().sum() > 0
++    assert q.lora_B.grad is not None and q.lora_B.grad.abs().sum() > 0
++    model.eval()
++    print("[ok] 3. gradients reach lora_A/B only, base weights stay frozen")
++
++    # ── 4. toggle ───────────────────────────────────────────────────────────
++    with torch.no_grad():
++        y_lora = model(*args)
++        assert not torch.allclose(y_lora, y_base), "randomized adapters had no effect?"
++        set_lora_enabled(model, False)
++        assert torch.equal(model(*args), y_base), "disabled LoRA != base model"
++        set_lora_enabled(model, True, expert="tactile")    # only tactile on
++        y_tac_only = model(*args)
++        # tactile adapters only change tactile tokens' outputs? No – attention
++        # is joint, but tactile tokens are LAST in the causal order, so latent
++        # and action tokens cannot see them:
++        assert torch.equal(y_tac_only[:, :8], y_base[:, :8])
++        assert not torch.allclose(y_tac_only[:, 8:], y_base[:, 8:])
++        set_lora_enabled(model, True)
++    print("[ok] 4. set_lora_enabled works (off → base, per-expert toggle)")
++
++    # ── 5. merge for saving ─────────────────────────────────────────────────
++    merged = merge_lora_state_dict(model.state_dict(), lora_scalings(model))
++    assert set(merged.keys()) == set(orig_sd.keys()), "merged ckpt keys differ from original"
++    plain = TinyVLA(cfg).float().eval()
++    plain.load_state_dict(merged, strict=True)
++    with torch.no_grad():
++        y_merged = plain(*args)
++    err = (y_merged - y_lora).abs().max().item()
++    assert err < 1e-4, f"merged model output differs by {err}"
++    print(f"[ok] 5. merged state dict loads strictly into a plain model (max |Δ|={err:.2e})")
++
++    print("\nALL LoRA CHECKS PASSED")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/train.py b/scripts/train.py
+index cfafad3..5c51c16 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -44,6 +44,8 @@ from transformers import AutoProcessor, set_seed
+ from datasets import Dataset as HFDataset
+ 
+ from qwen_vla import Qwen3VLVLAModel, extend_position_ids_for_flare, split_slow_fast_embeds
++from qwen_vla.lora import (apply_lora, expert_of, lora_scalings, lora_state_dict,
++                           lora_summary, merge_lora_state_dict)
+ import cv2
+ 
+ logger = logging.getLogger(__name__)
+@@ -71,6 +73,13 @@ def _axis_angle_to_arm9d(arm_aa):
+     return np.concatenate([arm_aa[:3], R[:, 0], R[:, 1]])
+ 
+ 
++def add_joint_state_noise(state, std):
++    """Joint-space state (e.g. Bench2Dex active joints): i.i.d. Gaussian joint noise (rad)."""
++    if std <= 0:
++        return state
++    return (state + np.random.normal(0.0, std, state.shape)).astype(np.float32)
++
++
+ def add_tracking_error_noise(state, te_mean, te_std, action_dim):
+     """Add tracking-error noise to robot state.
+ 
+@@ -174,7 +183,7 @@ class SftDataset(Dataset):
+     def _build_f6_history_index(self):
+         """Group per-sample tactile_f6 by episode (sorted by frame) so a sample
+         at frame f can fetch the previous `window` F6 frames (left-padded)."""
+-        frame_re = re.compile(r"(.+/episode_\d+)/image(\d+)_")
++        frame_re = re.compile(r"(.+/episode_[^/]+)/image(\d+)_")
+         by_ep = {}  # ep_dir -> list of (frame, f6[10,6])
+         n = len(self.hf_dataset)
+         for i in range(n):
+@@ -206,7 +215,7 @@ class SftDataset(Dataset):
+         episode/frame can't be resolved.
+         """
+         W = self.vqvae_window
+-        frame_re = re.compile(r"(.+/episode_\d+)/image(\d+)_")
++        frame_re = re.compile(r"(.+/episode_[^/]+)/image(\d+)_")
+         deforms = sample.get("tactile_image_deform", []) or []
+         cur = np.asarray(sample["tactile_f6"], dtype=np.float32).reshape(1, 10, 6)
+         m = frame_re.search(deforms[0]) if deforms else None
+@@ -336,6 +345,11 @@ class SftDataset(Dataset):
+             deforms = []
+             for x in batch:
+                 imgs = [self._open_gray(p) for p in x.get("tactile_image_deform", [])]
++                # Packed layout: a single [H, n*H] image with the n fingertip maps
++                # side by side (convert_bench2dex_to_trex_json.py --tactile-pack).
++                if len(imgs) == 1 and imgs[0].shape[1] > imgs[0].shape[0] \
++                        and imgs[0].shape[1] % imgs[0].shape[0] == 0:
++                    imgs = np.split(imgs[0], imgs[0].shape[1] // imgs[0].shape[0], axis=1)
+                 deforms.append(imgs)
+             deforms_tensor = torch.tensor(np.array(deforms)).unsqueeze(2)
+ 
+@@ -366,9 +380,13 @@ class SftDataset(Dataset):
+         if cfg.use_robot_state:
+             for x in batch:
+                 state_raw = np.array(x["state_fast"], dtype=np.float32)
+-                state_raw = add_tracking_error_noise(state_raw,
+-                                                     self.te_mean, self.te_std,
+-                                                     cfg.action_dim)
++                if cfg.action_dim % 31 != 0:
++                    # Joint-space state: the EEF (xyz + rot6d) noise path does not apply.
++                    state_raw = add_joint_state_noise(state_raw, getattr(cfg, "state_noise_std", 0.0))
++                else:
++                    state_raw = add_tracking_error_noise(state_raw,
++                                                         self.te_mean, self.te_std,
++                                                         cfg.action_dim)
+                 norm_state = self._normalize(state_raw, self.state_mask,
+                                      self.state_min, self.state_max)
+                 state_raw_list.append(torch.tensor(norm_state, dtype=torch.bfloat16))
+@@ -479,7 +497,31 @@ class SftDataset(Dataset):
+         }
+ 
+ 
+-def save_checkpoint(model, processor, accelerator, args, epoch, global_step, stats_data):
++def param_is_trainable(name: str, lora_cfg: dict, freeze_tactile: bool,
++                       lora_train_norms: bool = False, train_deform_encoder: bool = False) -> bool:
++    """Single source of truth for requires_grad (full-train and LoRA)."""
++    # 1) frozen pretrained towers (the deform CNN only with --train_deform_encoder 1)
++    if name.startswith("deform_encoder"):
++        return train_deform_encoder
++    if name.startswith("visual") or name.startswith("tactile_vqvae"):
++        return False                  # embedded VQ-VAE stays frozen
++    # 2) tactile expert + its head are frozen when there is no tactile input
++    if ("_tactile" in name or "final_layer_tactile" in name) and freeze_tactile:
++        return False
++    # 3) backbone expert in LoRA mode: only adapters (+ norms if asked).
++    #    For the latent expert this also freezes model.embed_tokens.
++    exp = expert_of(name)             # None for VLA heads → full train
++    if exp in lora_cfg:
++        if name.endswith(".lora_A") or name.endswith(".lora_B"):
++            return True
++        is_norm = "norm" in name and name.endswith(".weight") and "embed" not in name
++        return lora_train_norms and is_norm
++    # 4) everything else (full-train experts, VLA heads, flare) trains
++    return True
++
++
++def save_checkpoint(model, processor, accelerator, args, epoch, global_step, stats_data,
++                    lora_scalings_map=None):
+     save_dir = os.path.join(args.output_dir, f"checkpoint-{epoch}-{global_step}")
+ 
+     if accelerator.is_main_process:
+@@ -491,6 +533,13 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
+         os.makedirs(save_dir, exist_ok=True)
+ 
+         sd = accelerator.get_state_dict(model)
++        if lora_scalings_map:
++            # LoRA: keep the raw adapters for debugging, but write model.pt
++            # MERGED (W + scaling·B·A, no lora_* keys) so it has exactly the
++            # keys of a full-finetune checkpoint → test.py / deploy_policy.py
++            # and --resume_checkpoint load it unchanged.
++            torch.save(lora_state_dict(sd), os.path.join(save_dir, "lora_adapters.pt"))
++            sd = merge_lora_state_dict(sd, lora_scalings_map)
+         torch.save(sd, os.path.join(save_dir, "model.pt"))
+ 
+         processor.save_pretrained(os.path.join(save_dir, "processor"))
+@@ -505,6 +554,10 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
+                 "action_dim": args.action_dim,
+                 "action_chunk": args.action_chunk,
+                 "use_robot_state": args.use_robot_state,
++                "state_noise_std": getattr(args, "state_noise_std", 0.0),
++                "state_dropout": getattr(args, "state_dropout", 0.0),
++                "train_deform_encoder": getattr(args, "train_deform_encoder", 0),
++                "deform_encoder_lr": getattr(args, "deform_encoder_lr", 0.0),
+                 "use_tactile_deform": args.use_tactile_deform,
+                 "use_tactile_vec": getattr(args, "use_tactile_vec", 0),
+                 "tactile_intermediate_size": getattr(args, "tactile_intermediate_size", 0),
+@@ -521,6 +574,11 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
+                 "cascaded_total_steps": getattr(args, "cascaded_total_steps", 10),
+                 "cascaded_split_step":  getattr(args, "cascaded_split_step", 6),
+                 "flare_frame_stride": getattr(args, "flare_frame_stride", 2),
++                # Informational only: model.pt is already merged, so loaders
++                # never need these.  lora_adapters.pt holds the raw A/B.
++                "lora": getattr(args, "lora_cfg", None) or None,
++                "lora_targets": getattr(args, "lora_targets", None),
++                "lora_merged_into_model_pt": bool(lora_scalings_map),
+             }, f, indent=2)
+ 
+         with open(os.path.join(save_dir, "stats_data.json"), "w") as f:
+@@ -764,10 +822,17 @@ def train(args):
+         if os.path.exists(_ta_path):
+             with open(_ta_path) as f:
+                 resume_ta = json.load(f)
+-    if resume_ta.get("use_tactile_vqvae") and not bool(args.use_tactile_vqvae):
+-        args.use_tactile_vqvae = 1
+-        accelerator.print("[vqvae] embedded VQ-VAE auto-detected from resume checkpoint "
+-                          "(codes encoded on the fly; weights from model.pt).")
++    # --use_tactile_vqvae: -1 (default) = auto-enable when the resume checkpoint embeds a
++    # VQ-VAE; 0 = force off (e.g. deform-only post-training, where the eval adapter sends
++    # no VQ-VAE codes); 1 = force on.
++    if args.use_tactile_vqvae < 0:
++        args.use_tactile_vqvae = 1 if resume_ta.get("use_tactile_vqvae") else 0
++        if args.use_tactile_vqvae:
++            accelerator.print("[vqvae] embedded VQ-VAE auto-detected from resume checkpoint "
++                              "(codes encoded on the fly; weights from model.pt).")
++    elif not args.use_tactile_vqvae and resume_ta.get("use_tactile_vqvae"):
++        accelerator.print("[vqvae] --use_tactile_vqvae 0: embedded VQ-VAE of the resume "
++                          "checkpoint disabled (no tactile code tokens).")
+     if bool(args.use_tactile_vqvae) and vqvae_config is None:
+         vqvae_config = resume_ta.get("vqvae_config")
+ 
+@@ -781,6 +846,12 @@ def train(args):
+         args.vqvae_config_dict = vqvae_config   # persisted into training_args.json
+         args.use_tactile_code = 1   # the code embedder is still needed
+ 
++    # --low_host_mem: build the new MoT/VLA modules directly in bf16 instead of
++    # fp32 (~19 GB -> ~11 GB host RAM per rank).  The end state is unchanged:
++    # DeepSpeed casts the whole module to bf16 at init anyway.
++    _default_dtype = torch.get_default_dtype()
++    if args.low_host_mem:
++        torch.set_default_dtype(torch.bfloat16)
+     model = Qwen3VLVLAModel.from_pretrained_qwen3vl(
+         pretrained_path=args.model_path,
+         action_dim=args.action_dim,
+@@ -800,6 +871,7 @@ def train(args):
+     if args.use_tactile_deform:
+         model.load_deform_encoder_weights(args.deform_encoder_ckpt)
+     model.initialize_vla_weights()
++    torch.set_default_dtype(_default_dtype)
+     if vqvae_blob is not None:
+         model.load_tactile_vqvae(vqvae_blob)
+     if args.use_flare:
+@@ -825,7 +897,9 @@ def train(args):
+         ckpt_path = args.resume_checkpoint
+         if os.path.isdir(ckpt_path):
+             ckpt_path = os.path.join(ckpt_path, "model.pt")
+-        resume_sd = torch.load(ckpt_path, map_location="cpu")
++        # mmap: tensors stay file-backed instead of each rank holding a full
++        # in-RAM copy of the (multi-GB) checkpoint during load_state_dict.
++        resume_sd = torch.load(ckpt_path, map_location="cpu", mmap=True)
+         if "state_dict" in resume_sd:
+             resume_sd = resume_sd["state_dict"]
+         # Filter out keys with shape mismatch (e.g. tactile MLP from pretrain)
+@@ -841,31 +915,82 @@ def train(args):
+             accelerator.print(f"Skipped {len(skipped)} keys with shape mismatch (e.g. {skipped[0]})")
+         missing, unexpected = model.load_state_dict(filtered_sd, strict=False)
+         accelerator.print(f"Resumed: missing={len(missing)}, unexpected={len(unexpected)}")
++        del resume_sd, filtered_sd, model_sd
+ 
+     resumed_tactile = bool(args.resume_checkpoint) and args.resume_source == "midtrain"
++
++    # ── LoRA config (which experts get adapters instead of full training) ──
++    # Experts absent from lora_cfg keep the original behaviour (full train,
++    # or frozen for tactile when there is no tactile input).
++    lora_cfg = {}
++    for exp, on, r in (("latent",  args.lora_latent,  args.lora_rank_latent),
++                       ("action",  args.lora_action,  args.lora_rank_action),
++                       ("tactile", args.lora_tactile, args.lora_rank_tactile)):
++        if on:
++            lora_cfg[exp] = {"r": int(r), "alpha": float(args.lora_alpha_ratio) * int(r),
++                             "dropout": float(args.lora_dropout)}
++    if "tactile" in lora_cfg and freeze_tactile:
++        accelerator.print("[LoRA] --lora_tactile 1 ignored: no tactile input "
++                          "(use_tactile_vec=0, use_tactile_deform=0) → tactile expert is frozen.")
++        del lora_cfg["tactile"]
++    # LoRA needs MEANINGFUL frozen base weights.  Without a midtrain resume the
++    # tactile expert would be xavier-random, so in LoRA mode we copy it from
++    # the latent expert instead (like the action expert).  That copy is only
++    # possible when shapes match, i.e. --tactile_intermediate_size 0.
++    tactile_lora_from_latent = ("tactile" in lora_cfg) and not resumed_tactile
++    if tactile_lora_from_latent:
++        _named = dict(model.named_parameters())
++        _bad = [n for n, p in _named.items()
++                if expert_of(n) == "tactile"
++                and _named[n.replace("_tactile", "")].shape != p.shape]
++        if _bad:
++            raise ValueError(
++                "[LoRA] --lora_tactile 1 without a midtrain resume needs the tactile "
++                "expert to be initialised from the latent expert, but shapes differ "
++                f"(e.g. {_bad[0]}: --tactile_intermediate_size={args.tactile_intermediate_size}). "
++                "Fix: resume a midtrain ckpt (--resume_source midtrain), or set "
++                "--tactile_intermediate_size 0, or train tactile in full (--lora_tactile 0).")
++        del _named
++
+     if not freeze_tactile and not resumed_tactile:
+         # Tactile expert is a velocity predictor under cascaded flow matching,
+         # so the head must start non-trivial (no final-layer zero-init here).
++        _named = dict(model.named_parameters())
+         for name, param in model.named_parameters():
+             if "_tactile" in name:
+-                if param.ndim >= 2:
++                if tactile_lora_from_latent and expert_of(name) == "tactile":
++                    # LoRA base: copy latent weights (shapes checked above).
++                    param.data.copy_(_named[name.replace("_tactile", "")].data)
++                elif param.ndim >= 2:
+                     nn.init.xavier_uniform_(param)
+                 elif "norm" in name:
+                     nn.init.ones_(param)  # RMSNorm gain: zero would kill its branch
+                 elif param.ndim == 1:
+                     nn.init.zeros_(param)
+-        accelerator.print("Tactile expert re-initialized (resume_source=pretrain or no resume).")
++        del _named
++        if tactile_lora_from_latent:
++            accelerator.print("Tactile expert backbone copied from latent expert (LoRA base); "
++                              "final_layer_tactile re-initialized.")
++        else:
++            accelerator.print("Tactile expert re-initialized (resume_source=pretrain or no resume).")
+     elif resumed_tactile:
+         accelerator.print("Tactile expert weights kept from resumed midtrain checkpoint.")
+ 
++    # Inject adapters AFTER every load / copy / re-init above, so none of
++    # those loops touches lora_A / lora_B.
++    if lora_cfg:
++        targets = [t.strip() for t in args.lora_targets.split(",") if t.strip()]
++        apply_lora(model, lora_cfg, targets=targets, verbose=accelerator.is_main_process)
++    args.lora_cfg = lora_cfg   # persisted into training_args.json
++
+     for name, param in model.named_parameters():
+-        if (name.startswith("visual") or name.startswith("deform_encoder")
+-                or name.startswith("tactile_vqvae")):
+-            param.requires_grad = False   # embedded VQ-VAE stays frozen
+-        elif "_tactile" in name or "final_layer_tactile" in name:
+-            param.requires_grad = (not freeze_tactile)
+-        else:
+-            param.requires_grad = True
++        param.requires_grad = param_is_trainable(
++            name, lora_cfg, freeze_tactile, bool(args.lora_train_norms),
++            train_deform_encoder=bool(args.train_deform_encoder and args.use_tactile_deform))
++
++    if lora_cfg and accelerator.is_main_process:
++        lora_summary(model, print_fn=accelerator.print)
++    _lora_scalings_map = lora_scalings(model) if lora_cfg else None
+ 
+     # Keep the embedded VQ-VAE in eval + fp32 so on-the-fly codes match the
+     # standalone tokenizer (no EMA drift, full-precision normalization).
+@@ -879,14 +1004,49 @@ def train(args):
+     accelerator.print(f"Model: {total/1e6:.1f}M total, {trainable/1e6:.1f}M trainable")
+ 
+     no_decay = ["bias", "norm.weight", "q_norm.weight", "k_norm.weight"]
++    is_enc = lambda n: n.startswith("deform_encoder")  # noqa: E731
+     param_groups = [
+         {"params": [p for n, p in model.named_parameters()
+-                    if p.requires_grad and not any(nd in n for nd in no_decay)],
++                    if p.requires_grad and not is_enc(n) and not any(nd in n for nd in no_decay)],
+          "weight_decay": args.weight_decay},
+         {"params": [p for n, p in model.named_parameters()
+-                    if p.requires_grad and any(nd in n for nd in no_decay)],
++                    if p.requires_grad and not is_enc(n) and any(nd in n for nd in no_decay)],
+          "weight_decay": 0.0},
+     ]
++    enc_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad and is_enc(n)]
++    deform_ref = None
++    if enc_params:
++        enc_lr = args.deform_encoder_lr if args.deform_encoder_lr > 0 else args.learning_rate
++        param_groups += [
++            {"params": [p for n, p in enc_params if not any(nd in n for nd in no_decay)],
++             "weight_decay": args.weight_decay, "lr": enc_lr},
++            {"params": [p for n, p in enc_params if any(nd in n for nd in no_decay)],
++             "weight_decay": 0.0, "lr": enc_lr},
++        ]
++        param_groups = [g for g in param_groups if g["params"]]
++        deform_ref = (enc_params[0][0], enc_params[0][1].detach().float().cpu().clone())
++        accelerator.print(f"[deform_encoder] trainable: {sum(p.numel() for _, p in enc_params)/1e6:.2f}M "
++                          f"params, lr={enc_lr:g}")
++    if args.low_host_mem:
++        # DeepSpeed ZeRO-1/2 copies each param group to CPU and flattens it
++        # there at init (~2x the group size in host RAM per rank).  Splitting
++        # the groups into small chunks with identical hyper-parameters bounds
++        # that peak without changing the optimization.
++        max_numel = int(args.param_group_max_numel)
++        chunked = []
++        for group in param_groups:
++            chunk, numel = [], 0
++            for p in group["params"]:
++                if chunk and numel + p.numel() > max_numel:
++                    chunked.append({**group, "params": chunk})
++                    chunk, numel = [], 0
++                chunk.append(p)
++                numel += p.numel()
++            if chunk:
++                chunked.append({**group, "params": chunk})
++        param_groups = chunked
++        accelerator.print(f"[low_host_mem] {len(param_groups)} optimizer param groups "
++                          f"(<= {max_numel/1e6:.0f}M params each)")
+     optimizer = torch.optim.AdamW(param_groups, lr=args.learning_rate)
+ 
+     if getattr(args, "data_format", "json") == "lerobot":
+@@ -906,7 +1066,8 @@ def train(args):
+ 
+     dataloader = DataLoader(
+         dataset, batch_size=args.train_bsz_per_gpu, shuffle=True,
+-        collate_fn=dataset.collate_fn, num_workers=4, pin_memory=True,
++        collate_fn=dataset.collate_fn, num_workers=args.num_workers, pin_memory=True,
++        persistent_workers=args.num_workers > 0,
+     )
+ 
+     num_training_steps = (
+@@ -921,6 +1082,21 @@ def train(args):
+         min_lr_ratio=args.min_lr_ratio,
+     )
+ 
++    # Move to GPU before DeepSpeed init so its bf16 cast runs on-device: with
++    # several ranks casting ~4B mostly-fp32 params on CPU at once, a host with
++    # little free RAM can stall here for tens of minutes.  Parameters are
++    # moved in place, so the optimizer's param references stay valid.
++    model.to(accelerator.device)
++    if args.low_host_mem:
++        # Return the freed host copies of the parameters to the OS.
++        import ctypes
++        import gc
++        gc.collect()
++        try:
++            ctypes.CDLL("libc.so.6").malloc_trim(0)
++        except OSError:
++            pass
++
+     if val_dataloader is not None:
+         model, optimizer, dataloader, val_dataloader = accelerator.prepare(
+             model, optimizer, dataloader, val_dataloader)
+@@ -998,6 +1174,9 @@ def train(args):
+                 state_vec = batch["state_raw"].to(slow_embeds.device,
+                                                    dtype=slow_embeds.dtype)
+                 state_embeds = raw_model.state_embedder(state_vec).unsqueeze(1)
++                if getattr(args, "state_dropout", 0.0) > 0:
++                    keep = (torch.rand(B, device=state_embeds.device) >= args.state_dropout)
++                    state_embeds = state_embeds * keep.to(state_embeds.dtype)[:, None, None]
+             else:
+                 state_embeds = torch.empty((B, 0, slow_embeds.shape[2]), device=slow_embeds.device, dtype=slow_embeds.dtype)
+             n_state = state_embeds.shape[1]
+@@ -1218,13 +1397,26 @@ def train(args):
+                         f"act={val_m['val/action_loss']:.6f} "
+                         f"tac={val_m['val/tactile_loss']:.6f}")
+                     wandb.log(val_m, step=global_step)
++                    if deform_ref is not None:
++                        _w = dict(accelerator.unwrap_model(model).named_parameters())[deform_ref[0]]
++                        _rel = ((_w.detach().float().cpu() - deform_ref[1]).norm()
++                                / (deform_ref[1].norm() + 1e-12)).item()
++                        accelerator.print(f"  [deform_encoder] relative change of {deform_ref[0]}: {_rel:.3e}")
+ 
+             global_step += 1
++            if args.max_steps and global_step >= args.max_steps:
++                break
++
++        if args.max_steps and global_step >= args.max_steps:
++            # Throughput benchmarking: stop early and skip checkpointing.
++            accelerator.print(f"max_steps={args.max_steps} reached; stopping without saving.")
++            break
+ 
+         if (epoch + 1) % args.save_freq == 0 or epoch == args.n_epochs - 1:
+             accelerator.wait_for_everyone()
+             save_checkpoint(model, processor, accelerator, args,
+-                            epoch, global_step, dataset.stats_data)
++                            epoch, global_step, dataset.stats_data,
++                            lora_scalings_map=_lora_scalings_map)
+ 
+ 
+ if __name__ == "__main__":
+@@ -1246,6 +1438,9 @@ if __name__ == "__main__":
+     parser.add_argument("--max_ckpts", type=int, default=10)
+ 
+     parser.add_argument("--n_epochs", type=int, default=200)
++    parser.add_argument("--num_workers", type=int, default=4, help="Train DataLoader workers per rank.")
++    parser.add_argument("--max_steps", type=int, default=0,
++                        help="Stop after this many steps without saving (0 = off; for benchmarking).")
+     parser.add_argument("--save_freq", type=int, default=50)
+     parser.add_argument("--train_bsz_per_gpu", type=int, default=1)
+     parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
+@@ -1259,6 +1454,10 @@ if __name__ == "__main__":
+     parser.add_argument("--action_dim", type=int, default=31)
+     parser.add_argument("--action_chunk", type=int, default=8)
+     parser.add_argument("--use_robot_state", type=int, default=0)
++    parser.add_argument("--state_noise_std", type=float, default=0.0,
++                        help="Joint-space state noise std (rad) when action_dim is not a multiple of 31.")
++    parser.add_argument("--state_dropout", type=float, default=0.0,
++                        help="Training-only probability of zeroing the robot-state token.")
+     parser.add_argument("--use_tactile_vec", type=int, default=0)
+     parser.add_argument("--use_tactile_deform", type=int, default=1)
+     parser.add_argument("--deform_encoder_ckpt", type=str, default="")
+@@ -1271,6 +1470,13 @@ if __name__ == "__main__":
+                              "'midtrain': resumed ckpt already trained tactile (keep).")
+     parser.add_argument("--tactile_loss_weight", type=float, default=1.0)
+     parser.add_argument("--image_size", type=int, nargs=2, default=None, metavar=("W", "H"))
++    parser.add_argument("--low_host_mem", type=int, default=0,
++                        help="1: build the model in bf16 on the host to roughly halve "
++                             "per-rank CPU RAM during init (for memory-capped hosts), "
++                             "and split optimizer param groups (see --param_group_max_numel).")
++    parser.add_argument("--param_group_max_numel", type=float, default=2e8,
++                        help="With --low_host_mem 1: max params per optimizer group, which "
++                             "bounds DeepSpeed's per-group CPU flatten buffer.")
+ 
+     # Cascaded flow matching — action expert handles τ ∈ [τ_split, 1], tactile
+     # expert handles τ ∈ [0, τ_split].  Both predict velocity for the same
+@@ -1305,9 +1511,11 @@ if __name__ == "__main__":
+     # tactile_codes in the JSON.  --vqvae_ckpt supplies the frozen weights +
+     # F6 stats (or resume from a checkpoint already merged via
+     # scripts/merge_vqvae_into_ckpt.py).
+-    parser.add_argument("--use_tactile_vqvae", type=int, default=0,
++    parser.add_argument("--use_tactile_vqvae", type=int, default=-1,
+                         help="1: embed the VQ-VAE in the model and tokenize raw "
+-                             "F6 history on-the-fly (implies use_tactile_code).")
++                             "F6 history on-the-fly (implies use_tactile_code). "
++                             "-1 (default): auto-enable if the resume checkpoint embeds one; "
++                             "0: force off.")
+     parser.add_argument("--vqvae_ckpt", type=str, default="",
+                         help="Standalone VQ-VAE checkpoint (config/model_state/stats) "
+                              "to load into the embedded module.")
+@@ -1320,6 +1528,32 @@ if __name__ == "__main__":
+     parser.add_argument("--flare_frame_stride", type=int, default=2, help="Temporal stride for flare frame targets.")
+     parser.add_argument("--flare_layer_index", type=int, default=-1, help="Layer to extract flare hidden states from (-1=last, e.g. -7 for ~3/4 depth).")
+ 
++    # LoRA (qwen_vla/lora.py).  All 0 (default) → identical to full training.
++    # Per expert: 1 = train only low-rank adapters on its attn/MLP Linear
++    # layers (base weights frozen); 0 = original behaviour (full train).
++    # VLA heads (x/t_embedder, final_layer*, flare_*, tactile embedders) are
++    # always trained in full.  Saved model.pt is MERGED → test/deploy unchanged.
++    parser.add_argument("--lora_latent", type=int, default=0,
++                        help="1: LoRA on the latent (VLM) expert; also freezes embed_tokens.")
++    parser.add_argument("--lora_action", type=int, default=0,
++                        help="1: LoRA on the action expert.")
++    parser.add_argument("--lora_tactile", type=int, default=0,
++                        help="1: LoRA on the tactile expert (use a high rank); 0: full train.")
++    parser.add_argument("--lora_rank_latent", type=int, default=16)
++    parser.add_argument("--lora_rank_action", type=int, default=32)
++    parser.add_argument("--lora_rank_tactile", type=int, default=128)
++    parser.add_argument("--lora_alpha_ratio", type=float, default=2.0,
++                        help="alpha = ratio * rank for every expert (scaling alpha/r = ratio).")
++    parser.add_argument("--lora_dropout", type=float, default=0.0)
++    parser.add_argument("--lora_targets", type=str, default="attn,mlp",
++                        help="Comma list ⊆ {attn,mlp}: which Linear layers get adapters.")
++    parser.add_argument("--train_deform_encoder", type=int, default=0,
++                        help="1: fine-tune the deform CNN (frozen by default); needs --use_tactile_deform 1.")
++    parser.add_argument("--deform_encoder_lr", type=float, default=1e-5,
++                        help="LR for the deform CNN when --train_deform_encoder 1 (<= 0: main LR).")
++    parser.add_argument("--lora_train_norms", type=int, default=0,
++                        help="1: also train the RMSNorm gains of LoRA experts (tiny).")
++
+     # Validation
+     parser.add_argument("--val_ratio", type=float, default=0.0, help="Fraction of samples for validation (0=disable)")
+     parser.add_argument("--val_freq", type=int, default=0, help="Run validation every N steps (0=disable)")
+diff --git a/scripts/train_bench2dex.sh b/scripts/train_bench2dex.sh
+new file mode 100644
+index 0000000..08afc1f
+--- /dev/null
++++ b/scripts/train_bench2dex.sh
+@@ -0,0 +1,117 @@
++#!/bin/bash
++# Visual-only post-training of T-Rex on Bench2Dex data (joint-space actions).
++# Data comes from Bench2Dex/policy/TRex/convert_bench2dex_to_trex_json.py.
++# Tactile inputs are off (--use_tactile_vec 0 --use_tactile_deform 0), so only the
++# action-flow + flare losses train; the tactile expert stays frozen.
++#
++# Override any setting via env vars, e.g.
++#   NUM_GPUS=2 TRAIN_BSZ=4 GRAD_ACC=2 bash scripts/train_bench2dex.sh
++set -e
++
++PROJECT_ROOT=${PROJECT_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
++cd ${PROJECT_ROOT}/scripts
++
++export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
++export WANDB_MODE=${WANDB_MODE:-offline}
++export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-/tmp/${USER}_triton_cache}
++export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
++# Match nvidia-smi GPU numbering on hosts with mixed GPU models.
++export CUDA_DEVICE_ORDER=PCI_BUS_ID
++PYTHON_BIN=${PYTHON_BIN:-$HOME/miniconda3/envs/trex/bin}
++
++# Base VLM (architecture + processor); weights are then overwritten by RESUME_CHECKPOINT.
++# Both are read from a local-disk copy: loading them over NFS from every rank at
++# once is slow enough on this host to look like a hang.
++LOCAL_CACHE=${LOCAL_CACHE:-${HOME}/trex_cache}
++ORIGIN_MODEL_PATH=${ORIGIN_MODEL_PATH:-${LOCAL_CACHE}/Qwen3-VL-2B-Instruct}
++RESUME_CHECKPOINT=${RESUME_CHECKPOINT:-${LOCAL_CACHE}/T-Rex_midtrain_epoch6}
++DATA_JSON=${DATA_JSON:-${HOME}/trex_data/26_iiwa7_sharpa_stereo_v2/26_iiwa7_sharpa_stereo_v2.json}
++OUTPUT_DIR=${OUTPUT_DIR:-${PROJECT_ROOT}/trex_ckpt}
++
++EXPERIMENT_NAME=${EXPERIMENT_NAME:-trex_bench2dex_26_visual}
++RUN_NAME=${RUN_NAME:-${EXPERIMENT_NAME}_$(date +%m%d_%H%M)}
++
++NUM_GPUS=${NUM_GPUS:-2}
++ACTION_DIM=${ACTION_DIM:-54}
++ACTION_CHUNK=${ACTION_CHUNK:-16}
++TRAIN_BSZ=${TRAIN_BSZ:-4}
++GRAD_ACC=${GRAD_ACC:-1}
++LR=${LR:-1e-4}
++N_EPOCHS=${N_EPOCHS:-10}
++SAVE_FREQ=${SAVE_FREQ:-5}
++MAX_CKPTS=${MAX_CKPTS:-3}             # checkpoints kept on disk (oldest deleted first)
++VAL_RATIO=${VAL_RATIO:-0.02}
++VAL_FREQ=${VAL_FREQ:-500}
++
++# LoRA (see qwen_vla/lora.py).  0 = full training of that expert (old behaviour).
++# Saved model.pt is already merged, so test/deploy need no change.
++#   e.g. LORA_LATENT=1 LORA_ACTION=1 bash scripts/train_bench2dex.sh
++LORA_LATENT=${LORA_LATENT:-0}
++LORA_ACTION=${LORA_ACTION:-0}
++LORA_TACTILE=${LORA_TACTILE:-0}            # ignored here: tactile inputs are off → tactile frozen
++LORA_RANK_LATENT=${LORA_RANK_LATENT:-16}
++LORA_RANK_ACTION=${LORA_RANK_ACTION:-32}
++LORA_RANK_TACTILE=${LORA_RANK_TACTILE:-128}
++LORA_ALPHA_RATIO=${LORA_ALPHA_RATIO:-2.0}
++LORA_TARGETS=${LORA_TARGETS:-attn,mlp}
++
++# Single-node rendezvous on loopback with a free port: this host's reverse DNS name
++# does not resolve, so the default/standalone c10d rendezvous hangs.
++export PYTHONUNBUFFERED=1
++MASTER_PORT=${MASTER_PORT:-$(${PYTHON_BIN}/python -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")}
++
++${PYTHON_BIN}/accelerate launch \
++    --config_file ../config/sft_qwen.yaml \
++    --num_processes ${NUM_GPUS} \
++    --num_machines 1 \
++    --machine_rank 0 \
++    --main_process_ip 127.0.0.1 \
++    --main_process_port ${MASTER_PORT} \
++    train.py \
++    --model_path ${ORIGIN_MODEL_PATH} \
++    --data_format json --data_path ${DATA_JSON} \
++    --n_epochs ${N_EPOCHS} \
++    --save_freq ${SAVE_FREQ} \
++    --max_ckpts ${MAX_CKPTS} \
++    --action_dim ${ACTION_DIM} \
++    --action_chunk ${ACTION_CHUNK} \
++    --train_bsz_per_gpu ${TRAIN_BSZ} \
++    --gradient_accumulation_steps ${GRAD_ACC} \
++    --learning_rate ${LR} \
++    --min_lr_ratio 0 \
++    --warmup_rates 0.02 \
++    --weight_decay 0 \
++    --output_dir ${OUTPUT_DIR} \
++    --log_dir ${OUTPUT_DIR} \
++    --experiment_name ${EXPERIMENT_NAME} \
++    --run_name ${RUN_NAME} \
++    --use_robot_state 0 \
++    --use_tactile_vec 0 \
++    --use_tactile_deform 0 \
++    --tactile_intermediate_size 1536 \
++    --training_stage 2 \
++    --cascaded_total_steps 10 \
++    --cascaded_split_step 6 \
++    --resume_checkpoint ${RESUME_CHECKPOINT} \
++    --resume_source midtrain \
++    --use_flare 1 \
++    --n_flare_tokens_per_frame 4 \
++    --n_flare_steps 8 \
++    --flare_loss_weight 0.5 \
++    --flare_frame_stride 4 \
++    --flare_layer_index -1 \
++    --image_size 384 288 \
++    --low_host_mem 1 \
++    --val_ratio ${VAL_RATIO} \
++    --val_freq ${VAL_FREQ} \
++    --max_val_batches 30 \
++    --lora_latent ${LORA_LATENT} \
++    --lora_action ${LORA_ACTION} \
++    --lora_tactile ${LORA_TACTILE} \
++    --lora_rank_latent ${LORA_RANK_LATENT} \
++    --lora_rank_action ${LORA_RANK_ACTION} \
++    --lora_rank_tactile ${LORA_RANK_TACTILE} \
++    --lora_alpha_ratio ${LORA_ALPHA_RATIO} \
++    --lora_targets ${LORA_TARGETS}
++
++echo ">>> Post-training finished."

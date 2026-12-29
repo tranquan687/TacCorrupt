@@ -1,0 +1,37 @@
+# ViTacFormer on the Bench2Dex policy server (policy/ViTacFormer/deploy_policy.py).
+# Eval: bash policy/TRex/eval_tactile_channels.sh TASK ROBOT_KEY f6 --policy ViTacFormer --ckpt <run dir> ...
+# (TACTILE_MODE f6 makes the client send the raw fingertip wrench; none for a vision-only run.)
+policy_name: ViTacFormer
+task_name: 26_canned_food_tray_line_arrangement
+task_config: replay
+seed: 100000000
+instruction_type: unseen
+host: 127.0.0.1
+port: 9000
+episode_steps: 800
+warmup_steps: 60
+num_episodes: 0
+
+# ViTacFormer clone (model code is imported from there).
+vitac_root: ViTacFormer   # path to a ViTacFormer clone (or set VITAC_ROOT)
+# train_b2d.py run dir (policy_last.ckpt, normalize.pkl, joint_names.json) or a .ckpt inside it.
+checkpoint_path: null
+
+# true: ACT-style temporal ensembling, one action per 20 Hz step (weights exp(-k * age));
+# false: execute exec_horizon actions per query.
+temporal_agg: true
+temporal_agg_k: 0.01
+# Baseline since 2026-11-07 = ViTacFormer's own deploy (inference.py, 60 Hz data, chunk 100 = 1.67 s):
+# query every 0.1 s and average the ~17 chunks of the last 1.67 s, newest weighing most.  At 20 Hz:
+# query every 2 steps, average the chunks queried in the last 34 steps, newest first.
+# Old setting (ACT default, all ViTacFormer evals before 2026-11-07): 1 / null (= chunk, 100 steps
+# = 5 s) / false.
+temporal_agg_every: 2
+temporal_agg_window: 34
+temporal_agg_newest_first: true
+exec_horizon: 20
+# Ablation: feed all-zero fingertip wrench.
+zero_tactile: false
+
+robot_key: multi_iiwa7_with_sharpa
+use_active_dof: true

@@ -1,0 +1,58 @@
+Table RQ1: clean successes, tac / no-touch
+  milk box DeCAL        25  18
+  milk box ViTacFormer  27  24
+  milk box T-Rex        36  33
+  gelatin  DeCAL        32  28
+  gelatin  ViTacFormer  33  33
+  brush    DeCAL        16   2
+  brush    ViTacFormer  26  19
+
+Table RQ2: milk box, successes by fault and severity s=1/3/5 (+ = held out from FA)
+                            DeCAL    ViTacFormer          T-Rex
+  clean                        25             27             36
+  stuck_value +         9   0   0     15   4   0     37  34  38
+  bias_drift           24   0   0     24  10   2     40  42  36
+  site_loss            28  20   4     26  26  30     35  39  35
+  taxel_dropout        22  15   7     31  30  36     34  32  34
+  saturation +         26  17   6     29  31  30     33  39  38
+  latency +            22  26  11     27  30  37     31  33  35
+  hysteresis +         28  23  21     28  32  29     34  35  35
+  crosstalk            25  24  25     27  29  32     37  36  36
+
+Table RQ3: DeCAL, milk box, s=5 unless noted
+                      Orig  Filter  FA-0.5  FA-0.8  Torque    TVCG
+  clean                 25      25      21      27      23      24
+  stuck_value            0       0      14       2      25      21
+  saturation             6      20      21       9      25      26
+  latency               11      18      19      16      22      18
+  hysteresis            21      22      14      18      18      19
+  bias_drift             0      --      --      --      24      17
+  bias_drift s=3         0      15      24      25      --      20
+  site_loss              4      22      15       8      23      25
+  taxel_dropout          7      16      18      11      23      25
+  crosstalk             25      25      22      25      21      25
+  mean, 7 faults      10.6    17.6    17.6    12.7    22.4    22.7
+    as % of 50         21%     35%     35%     25%     45%     45%
+
+Table transfer: Orig -> TVCG, s=5, one paired set on machine A
+                    ViTacFormer milk     DeCAL gelatin       DeCAL brush
+  clean                     28 -> 30          36 -> 35          13 -> 13
+  stuck_value                0 -> 27           0 -> 34           0 -> 13
+  bias_drift                 2 -> 14           0 -> 36           0 -> 14
+  site_loss                 30 -> 29          35 -> 38          14 -> 13
+  taxel_dropout             33 -> 30          35 -> 35          15 -> 16
+  saturation                28 -> 31          35 -> 36          15 -> 11
+  latency                   38 -> 27          36 -> 37          14 -> 14
+  hysteresis                31 -> 30          34 -> 35          16 -> 14
+  crosstalk                 31 -> 28          35 -> 34          14 -> 15
+
+Text and appendix numbers (DeCAL, milk box unless noted)
+  TVCG, torque noise 0.5 x spread: clean 25, stuck s5 20, bias s5 21
+  TVCG, torque noise 1.0 x spread: clean 15, stuck s5 5, bias s5 3
+  stuck_value s1: Orig 9 -> TVCG 21
+  bias_drift s1: Orig 24 -> TVCG 16
+  stuck_value s3: Orig 0, Filter 23, TVCG 22, zero fill 20, oracle flag 22
+  site_loss s3: Orig 20, Filter 27, TVCG 20, zero fill 21, oracle flag 22
+  recalibration rule: clean 23, stuck s3 25, bias s3 13
+  oracle flag: stuck s5 22, bias s3 20 (42 episodes)
+  all pads zero (site loss s5): milk 4, brush 14
