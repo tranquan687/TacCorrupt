@@ -100,7 +100,7 @@ python analysis/make_tables.py    # RQ1, RQ2 grid, RQ3 (DeCAL milk), transfer, t
 **Closed-loop evaluation.** See [integrations/bench2dex/README.md](integrations/bench2dex/README.md). In short:
 
 ```bash
-cd Bench2Dex && git checkout fd90dcc && git apply <this repo>/integrations/bench2dex/bench2dex.patch
+git clone https://github.com/Bench2Dex/Bench2Dex.git && cd Bench2Dex && git checkout fd90dcc && git apply <this repo>/integrations/bench2dex/bench2dex.patch
 cp -r <this repo>/integrations/policies/{DeCAL,ViTacFormer,TRex} policy/
 export B2D_ROOT=$PWD B2D_DATA=<teleop data> GPU=0
 bash <this repo>/integrations/bench2dex/eval.sh DeCAL milk <ckpt> stuck_value:5 1 50                  # Orig

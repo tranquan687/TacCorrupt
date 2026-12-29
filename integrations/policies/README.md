@@ -6,9 +6,9 @@ Bench2Dex policy server loads. Each policy needs its own upstream code:
 
 | policy | upstream | what is here |
 |---|---|---|
-| DeCAL (arXiv:2609.09119) | DeCAL repository, `DECAL_ROOT` | LeRobot conversion, norm stats, training entry point with the Bench2Dex robot registered, fault-augmented training (`tac_aug.py`), `train.sh` |
-| ViTacFormer (RSS) | ViTacFormer repository, `VITAC_ROOT` | training cache, dataset, training entry point, `train.sh` |
-| T-Rex (arXiv:2606.17055) | T-Rex repository at `ba4047c`, `TREX_ROOT` | `trex_bench2dex.patch` (apply inside the T-Rex clone), data conversion, 62-D end-effector action space, tactile inputs, `train.sh` |
+| DeCAL (arXiv:2609.09119) | [AureleoPKU/DeCAL](https://github.com/AureleoPKU/DeCAL), `DECAL_ROOT` | LeRobot conversion, norm stats, training entry point with the Bench2Dex robot registered, fault-augmented training (`tac_aug.py`), `train.sh` |
+| ViTacFormer (RSS) | [RoboVerseOrg/ViTacFormer](https://github.com/RoboVerseOrg/ViTacFormer), `VITAC_ROOT` | training cache, dataset, training entry point, `train.sh` |
+| T-Rex (arXiv:2606.17055) | [ZhuoyangLiu2005/T-Rex](https://github.com/ZhuoyangLiu2005/T-Rex) at `ba4047c`, `TREX_ROOT` | `trex_bench2dex.patch` (apply inside the T-Rex clone), data conversion, 62-D end-effector action space, tactile inputs, `train.sh` |
 
 Recipes used in the paper (details in its appendix):
 

@@ -8,7 +8,7 @@ and ten fingertip tactile pads).
 1. Clone Bench2Dex and check out the commit the patch was made against, then apply the patch:
 
    ```bash
-   git clone <Bench2Dex repository> Bench2Dex && cd Bench2Dex
+   git clone https://github.com/Bench2Dex/Bench2Dex.git Bench2Dex && cd Bench2Dex
    git checkout fd90dcc625b66c2e535a8b25bcf75bc81c7b080d
    git apply <taccorrupt>/integrations/bench2dex/bench2dex.patch
    cp -r <taccorrupt>/integrations/policies/{DeCAL,ViTacFormer,TRex} policy/
