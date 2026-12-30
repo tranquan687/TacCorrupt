@@ -13,7 +13,7 @@
   @media (prefers-color-scheme: dark) {
     :root { --ink: #e6edf3; --muted: #9aa4af; --rule: #30363d; --bg: #0f1216; --panel: #161b22;
             --accent: #7aa7e8; --bad: #e88a74; --good: #73c193; }
-    img.fig { background: #fff; }
+    img.fig, video.fig { background: #fff; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink);
@@ -29,7 +29,7 @@
              padding: 7px 18px; background: var(--panel); }
   .links a:hover { border-color: var(--accent); color: var(--accent); }
   figure { margin: 24px 0; }
-  img.fig { width: 100%; height: auto; display: block; border-radius: 4px; }
+  img.fig, video.fig { width: 100%; height: auto; display: block; border-radius: 4px; }
   figcaption { color: var(--muted); font-size: 15px; margin-top: 8px; }
   .tldr { background: var(--panel); border-left: 3px solid var(--accent); padding: 14px 18px; border-radius: 0 4px 4px 0; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 18px 0; }
@@ -70,6 +70,14 @@
   <a href="#results">Results</a>
   <a href="#bibtex">BibTeX</a>
 </div>
+
+<figure>
+  <video class="fig" src="static/intro.mp4" poster="static/intro_poster.jpg" controls muted playsinline preload="metadata"
+    aria-label="68-second overview video: tactile faults, how a stuck pad breaks a frozen policy, how TVCG checks each pad against joint torques, a side-by-side rollout, how much of the lost success is recovered, and what is not repaired."></video>
+  <figcaption>Overview video (68 s, no audio). TVCG is a mitigation: it aims to bring a policy with faulty sensors back
+  to its healthy-sensor level, not beyond. The fault traces are illustrations; the footage is a kinematic replay of
+  logged DeCAL rollouts on the milk-box stage.</figcaption>
+</figure>
 
 <figure>
   <img class="fig" src="static/hero.jpg" alt="Left: a stuck fingertip pad reports constant contact; the frozen policy keeps the hand open and knocks over a can. Right: TVCG checks the pad against joint torques and passes the corrected signal; the policy grasps the milk box.">
@@ -117,22 +125,55 @@ T-Rex on Bench2Dex, a bimanual benchmark with two dexterous hands and ten finger
 <p class="note">&dagger; held out from the fault-augmented (FA) training baselines.</p>
 
 <h2>Torque-Verified Contact Gate</h2>
+<p><strong>Goal.</strong> TVCG is a mitigation, not a way to make a policy better than it is. It sits between the
+tactile sensor and a frozen policy, and its job is to keep the policy close to its healthy-sensor performance when
+pads fail, while leaving it unchanged when they do not. It needs no retraining and no access to the policy.</p>
+<p><strong>Why joint torques.</strong> A fingertip that presses on an object loads that finger's joints, so the joint
+torques carry a second, independent estimate of fingertip contact. Tactile faults (a stuck, drifting or dead pad) do
+not affect this channel. TVCG uses it as a witness for every pad at every step.</p>
 <figure>
   <img class="fig" src="static/tvcg.png" alt="TVCG in four steps: a contact net reads joint torques and angles; its contact probability is compared with the tactile reading; a pad is trusted only after three agreeing steps and latched out after ten disagreeing steps; untrusted pads receive the torque estimate.">
 </figure>
-<p>For each fingertip pad, two small MLPs read the torques and angles of that finger's joints and output a contact
-probability and a wrench estimate. They are trained on clean replays of the demonstrations and never see the tactile
-signal or the policy. A tactile reading reaches the policy only after it has agreed with the torque estimate for three
-consecutive steps. A pad that reports a contact the torques cannot explain (phantom), or misses one they do explain
-(missing), for ten consecutive steps is marked faulty for the rest of the episode. Untrusted pads receive the torque
-estimate. The policy is unchanged.</p>
+<h3>1. Contact net</h3>
+<p>For each pad i, two small MLPs (two hidden layers of 128 units, one network shared by all ten pads) read the
+torques and angles of that finger's joints, their changes over 1 and 3 steps, and a pad index. One outputs a contact
+probability p<sub>i</sub>, the other a wrench estimate F&#770;<sub>i</sub>. They are trained on clean replays of the
+task's demonstrations (80 episodes), with labels from the simulator's fingertip force, and never see the tactile signal
+or the policy. On logged closed-loop steps of the milk task they separate contact from no contact with an AUROC of
+0.996.</p>
+<h3>2. Agreement test</h3>
+<p>At every step each pad's reading F<sub>i</sub> is compared with the net. The pad <em>disagrees</em> if</p>
+<ul>
+  <li><strong>phantom:</strong> it reports contact (|F| &gt; 1.34 N) that the torques do not explain (p<sub>i</sub> &lt; 0.1);</li>
+  <li><strong>missing:</strong> it reports no contact although the torques say there is one (p<sub>i</sub> &gt; 0.95);</li>
+  <li><strong>force mismatch:</strong> both say contact, but the magnitudes differ by more than max(2 N, 50% of |F&#770;<sub>i</sub>|).</li>
+</ul>
+<h3>3. Gate and latch</h3>
+<p>The policy receives</p>
+<pre><code>F̄_i = F_i                  if the pad has agreed for &ge; 3 consecutive steps and is not latched
+F̄_i = F̂_i · [p_i &gt; 0.5]    otherwise</code></pre>
+<p>Trust must be earned: a pad starts untrusted, and one disagreement resets its counter. A pad that reports phantom or
+missing contact for 10 consecutive steps (0.5 s) is latched as faulty for the rest of the episode, so a stuck pad that
+happens to agree during a real contact is not trusted again. The gate costs two small MLP evaluations per step on the
+CPU.</p>
+<h3>Why a gate, and not detect-then-replace</h3>
+<p>A detector sees a fault only after several steps of disagreement, and the policy acts on the faulty signal in the
+meantime. Our <em>Filter</em> baseline is exactly this: the latch alone, substituting only after detection. With all
+pads stuck from the first step it fails every episode, while TVCG never lets the fault reach the policy. The
+<em>Torque</em> baseline always substitutes the estimate and never uses the sensor; in our stages it matches TVCG on
+average (45% vs. 45%). The gate exists to keep touch available where it carries information beyond torque, which none
+of our stages tests.</p>
+<h3>What it does not repair</h3>
+<p>Faults whose output still agrees with the torques, such as latency and hysteresis, pass the test and are not
+repaired. A disagreement is blamed on the tactile pad by assumption, so the torque channel must be more reliable than
+the tactile one: torque noise at the scale of the torque signal breaks the gate.</p>
 
 <h2 id="results">Results</h2>
 
 <div class="cards">
-  <div class="card"><div class="num">0 &rarr; 21</div><div class="lab">DeCAL successes out of 50 with all ten pads stuck, without and with TVCG (clean: 25)</div></div>
-  <div class="card"><div class="num">21% &rarr; 45%</div><div class="lab">DeCAL success averaged over seven faults at the highest severity, without and with TVCG</div></div>
-  <div class="card"><div class="num">0 &rarr; 34</div><div class="lab">stuck pads on a new task (gelatin stage), contact net applied zero-shot (clean: 36)</div></div>
+  <div class="card"><div class="num">25 &rarr; 0 &rarr; 21</div><div class="lab">DeCAL successes out of 50: healthy sensors, all ten pads stuck, stuck pads through TVCG</div></div>
+  <div class="card"><div class="num">10.6 &rarr; 22.7</div><div class="lab">DeCAL mean successes under seven faults, without and with TVCG; healthy-sensor level is 25</div></div>
+  <div class="card"><div class="num">24 vs. 25</div><div class="lab">DeCAL on healthy sensors with and without TVCG: the gate does not add skill and barely costs any</div></div>
 </div>
 
 <h3>Faults that report a false contact are catastrophic</h3>
@@ -168,6 +209,15 @@ stage (DeCAL 25 vs. 18, ViTacFormer 27 vs. 24, T-Rex 36 vs. 33 without touch).</
   <figcaption>The same episode (identical seed) under DeCAL. With all ten pads stuck, the hand stays open and knocks
   over a can. With the stuck signal passed through TVCG, the frozen policy behaves as it does with clean
   sensors.</figcaption>
+</figure>
+<figure>
+  <video class="fig" src="static/demo_rollout.mp4" poster="static/demo_poster.jpg" controls muted loop playsinline preload="metadata"
+    aria-label="Side-by-side video of one DeCAL milk-box episode: clean sensors with TVCG, all pads stuck with the Filter baseline, and all pads stuck with TVCG."></video>
+  <figcaption>Video: another episode (episode 13) under DeCAL, first 12 s. Left: clean sensors with TVCG on. Middle:
+  all pads stuck at s = 5 with the Filter baseline, which substitutes only after it detects a fault and fails when the
+  fault is present from the first step; the hand never grasps the box, knocks a can over, and the episode times out.
+  Right: the same stuck signal through TVCG; the policy places the box on the tray. Kinematic replay of the logged
+  rollouts.</figcaption>
 </figure>
 <p>DeCAL on the milk-box stage, faults at s = 5. <em>Orig</em>: no protection. <em>Filter</em>: substitute the torque
 estimate only after a pad is detected as faulty. <em>FA-0.5 / FA-0.8</em>: DeCAL retrained with fault augmentation,
